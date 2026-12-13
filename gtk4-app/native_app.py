@@ -18,6 +18,7 @@ import hashlib
 import json
 import mimetypes
 import os
+import random
 import secrets
 import shutil
 import threading
@@ -40,7 +41,8 @@ gi.require_version("Adw", "1")
 gi.require_version("Soup", "3.0")
 gi.require_version("Gst", "1.0")
 gi.require_version("GdkPixbuf", "2.0")
-from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Gst, Gtk, Soup
+from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Gst, Gtk, Pango, Soup
+from local_translation import translate_comment as translate_comment_locally
 
 Gst.init(None)
 
@@ -52,6 +54,24 @@ USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/124.0.0.0 Safari/537.36 LoopsDesktop/1.0"
 )
+
+TRANSLATION_LANGUAGES = [
+    ("pt", "Português"),
+    ("en", "English"),
+    ("es", "Español"),
+    ("fr", "Français"),
+    ("de", "Deutsch"),
+    ("it", "Italiano"),
+    ("nl", "Nederlands"),
+    ("ru", "Русский"),
+    ("uk", "Українська"),
+    ("pl", "Polski"),
+    ("ja", "日本語"),
+    ("ko", "한국어"),
+    ("zh", "中文"),
+    ("ar", "العربية"),
+    ("hi", "हिन्दी"),
+]
 
 
 # ==============================================================================
@@ -263,7 +283,8 @@ class ImageCache:
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def make_animated_media(self, url, width=140, height=140, fallback_video_url=None):
+    def make_animated_media(self, url, width=140, height=140, fallback_video_url=None,
+                            allow_video_fallback=True):
         """Show an animated GIF with GdkPixbuf, falling back to a looping video."""
         frame = Gtk.AspectFrame()
         frame.set_ratio(width / max(1, height))
@@ -296,7 +317,8 @@ class ImageCache:
             return False
 
         if not url:
-            GLib.idle_add(show_video, fallback_video_url)
+            if allow_video_fallback:
+                GLib.idle_add(show_video, fallback_video_url)
             return frame
 
         def worker():
@@ -311,22 +333,85 @@ class ImageCache:
                     local_path.write_bytes(response.get_data())
                 animation = GdkPixbuf.PixbufAnimation.new_from_file(str(local_path))
                 if animation.is_static_image():
-                    raise RuntimeError("A prévia é uma imagem sem animação.")
+                    pixbuf = animation.get_static_image()
+                    if pixbuf:
+                        GLib.idle_add(picture.set_paintable, Gdk.Texture.new_for_pixbuf(pixbuf))
+                    if allow_video_fallback:
+                        GLib.idle_add(show_video, fallback_video_url)
+                    return
                 GLib.idle_add(self._start_pixbuf_animation, frame, picture, animation)
             except Exception as error:
                 print(f"GIF image decode failed: {error}")
-                GLib.idle_add(show_video, fallback_video_url)
+                if allow_video_fallback and fallback_video_url:
+                    GLib.idle_add(show_video, fallback_video_url)
+
+        threading.Thread(target=worker, daemon=True).start()
+        return frame
+
+    def make_autoplay_video(self, url, mime="video/mp4", width=140, height=140):
+        """Render a muted, looping video as a paintable, without player controls."""
+        frame = Gtk.AspectFrame()
+        frame.set_ratio(width / max(1, height))
+        frame.set_obey_child(False)
+        frame.set_size_request(width, height)
+        frame.set_overflow(Gtk.Overflow.HIDDEN)
+
+        picture = Gtk.Picture()
+        picture.set_size_request(width, height)
+        picture.set_content_fit(Gtk.ContentFit.COVER)
+        picture.set_can_shrink(True)
+        picture.set_hexpand(True)
+        picture.set_vexpand(True)
+        frame.set_child(picture)
+
+        extensions = {
+            "video/webm": ".webm",
+            "video/mp4": ".mp4",
+            "video/quicktime": ".mov",
+        }
+        suffix = extensions.get((mime or "").lower(), ".mp4")
+        local_path = self.cache_dir / f"{hashlib.sha256(url.encode()).hexdigest()}{suffix}"
+
+        def worker():
+            try:
+                if not local_path.exists():
+                    msg = Soup.Message.new("GET", url)
+                    response = self._session.send_and_read(msg, None)
+                    if msg.get_status() != 200 or not response:
+                        raise RuntimeError(f"HTTP {msg.get_status()}")
+                    local_path.write_bytes(response.get_data())
+                GLib.idle_add(show_video_file, str(local_path))
+            except Exception as error:
+                print(f"Comment GIF video load failed: {error}")
+
+        def show_video_file(path):
+            try:
+                media = Gtk.MediaFile.new_for_file(Gio.File.new_for_path(path))
+                media.set_loop(True)
+                media.set_muted(True)
+                picture.set_paintable(media)
+                frame.connect("map", lambda _frame: media.play())
+                frame.connect("unmap", lambda _frame: media.pause())
+                if frame.get_mapped():
+                    media.play()
+            except Exception as error:
+                print(f"Comment GIF video playback failed: {error}")
+            return False
 
         threading.Thread(target=worker, daemon=True).start()
         return frame
 
     def _start_pixbuf_animation(self, frame, picture, animation):
-        iterator = animation.get_iter(None)
-        state = {"source": None}
+        state = {"source": None, "iterator": animation.get_iter(None)}
 
         def schedule_next():
-            delay = iterator.get_delay_time()
-            if delay < 0 or not frame.get_mapped():
+            delay = state["iterator"].get_delay_time()
+            if not frame.get_mapped():
+                return
+            if delay < 0:
+                state["iterator"] = animation.get_iter(None)
+                delay = state["iterator"].get_delay_time()
+            if delay < 0:
                 return
             state["source"] = GLib.timeout_add(max(20, delay), advance)
 
@@ -334,7 +419,13 @@ class ImageCache:
             state["source"] = None
             if not frame.get_mapped():
                 return False
+            iterator = state["iterator"]
             iterator.advance(None)
+            if iterator.get_delay_time() < 0:
+                # Ignore a GIF's finite loop count in comments: play it like an
+                # inline GIF and begin again after the last frame.
+                iterator = animation.get_iter(None)
+                state["iterator"] = iterator
             pixbuf = iterator.get_pixbuf()
             if pixbuf:
                 picture.set_paintable(Gdk.Texture.new_for_pixbuf(pixbuf))
@@ -342,7 +433,7 @@ class ImageCache:
             return False
 
         def on_map(_widget):
-            pixbuf = iterator.get_pixbuf()
+            pixbuf = state["iterator"].get_pixbuf()
             if pixbuf:
                 picture.set_paintable(Gdk.Texture.new_for_pixbuf(pixbuf))
             schedule_next()
@@ -355,7 +446,7 @@ class ImageCache:
 
         frame.connect("map", on_map)
         frame.connect("unmap", on_unmap)
-        pixbuf = iterator.get_pixbuf()
+        pixbuf = state["iterator"].get_pixbuf()
         if pixbuf:
             picture.set_paintable(Gdk.Texture.new_for_pixbuf(pixbuf))
         schedule_next()
@@ -418,6 +509,9 @@ class GstPlayer:
         self.on_eos = on_eos
         self.duration_sec = 0.0
         self.position_sec = 0.0
+        self.volume = 1.0
+        self.on_state_changed = None
+        self.on_seeked = None
 
         self.playbin = Gst.ElementFactory.make("playbin3", None)
         self.sink = Gst.ElementFactory.make("gtk4paintablesink", None)
@@ -488,10 +582,14 @@ class GstPlayer:
             Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT,
             ns,
         )
+        if self.on_seeked:
+            self.on_seeked(position_sec)
 
     def set_playing(self, playing):
         self.playing = bool(playing)
         self.playbin.set_state(Gst.State.PLAYING if playing else Gst.State.PAUSED)
+        if self.on_state_changed:
+            self.on_state_changed()
 
     def toggle_playing(self):
         self.set_playing(not self.playing)
@@ -500,6 +598,10 @@ class GstPlayer:
     def set_muted(self, muted):
         self.playbin.set_property("mute", bool(muted))
 
+    def set_volume(self, volume):
+        self.volume = max(0.0, min(1.0, float(volume)))
+        self.playbin.set_property("volume", self.volume)
+
     def stop(self):
         self.playbin.set_state(Gst.State.NULL)
         try:
@@ -507,6 +609,314 @@ class GstPlayer:
             self._bus.remove_signal_watch()
         except Exception:
             pass
+
+
+# ==============================================================================
+# MPRIS D-Bus service
+# ==============================================================================
+
+class MprisService:
+    """Expose the current feed video through the freedesktop MPRIS interface."""
+
+    OBJECT_PATH = "/org/mpris/MediaPlayer2"
+    BUS_NAME = "org.mpris.MediaPlayer2.Loops"
+
+    XML = """
+    <node>
+      <interface name="org.mpris.MediaPlayer2">
+        <method name="Raise"/>
+        <method name="Quit"/>
+        <property name="CanQuit" type="b" access="read"/>
+        <property name="CanRaise" type="b" access="read"/>
+        <property name="HasTrackList" type="b" access="read"/>
+        <property name="Identity" type="s" access="read"/>
+        <property name="DesktopEntry" type="s" access="read"/>
+        <property name="SupportedUriSchemes" type="as" access="read"/>
+        <property name="SupportedMimeTypes" type="as" access="read"/>
+      </interface>
+      <interface name="org.mpris.MediaPlayer2.Player">
+        <method name="Next"/>
+        <method name="Previous"/>
+        <method name="Pause"/>
+        <method name="PlayPause"/>
+        <method name="Stop"/>
+        <method name="Play"/>
+        <method name="Seek"><arg name="Offset" type="x" direction="in"/></method>
+        <method name="SetPosition"><arg name="TrackId" type="o" direction="in"/><arg name="Position" type="x" direction="in"/></method>
+        <method name="OpenUri"><arg name="Uri" type="s" direction="in"/></method>
+        <signal name="Seeked"><arg name="Position" type="x"/></signal>
+        <property name="PlaybackStatus" type="s" access="read"/>
+        <property name="LoopStatus" type="s" access="readwrite"/>
+        <property name="Rate" type="d" access="read"/>
+        <property name="Shuffle" type="b" access="readwrite"/>
+        <property name="Metadata" type="a{sv}" access="read"/>
+        <property name="Volume" type="d" access="readwrite"/>
+        <property name="Position" type="x" access="read"/>
+        <property name="MinimumRate" type="d" access="read"/>
+        <property name="MaximumRate" type="d" access="read"/>
+        <property name="CanGoNext" type="b" access="read"/>
+        <property name="CanGoPrevious" type="b" access="read"/>
+        <property name="CanPlay" type="b" access="read"/>
+        <property name="CanPause" type="b" access="read"/>
+        <property name="CanSeek" type="b" access="read"/>
+        <property name="CanControl" type="b" access="read"/>
+      </interface>
+    </node>
+    """
+
+    def __init__(self, window):
+        self.window = window
+        self.player = window.player
+        self.connection = None
+        self.registration_ids = []
+        self.owner_id = 0
+        self.track_id = "/org/mpris/MediaPlayer2/Track/NoTrack"
+        self.track_url = ""
+        self.title = "Loops"
+        self.artist = "Loops"
+        self.art_url = ""
+        self.loop_status = "Track"
+        self.shuffle = False
+        self._last_duration = -1
+
+        try:
+            node = Gio.DBusNodeInfo.new_for_xml(self.XML)
+            self.connection = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            for interface_name in ("org.mpris.MediaPlayer2", "org.mpris.MediaPlayer2.Player"):
+                interface = node.lookup_interface(interface_name)
+                registration_id = self.connection.register_object(
+                    self.OBJECT_PATH, interface, self._method_call,
+                    self._get_property, self._set_property
+                )
+                self.registration_ids.append(registration_id)
+            self.owner_id = Gio.bus_own_name_on_connection(
+                self.connection, self.BUS_NAME, Gio.BusNameOwnerFlags.NONE,
+                None, self._name_lost
+            )
+            self.player.on_state_changed = self._playback_changed
+            self.player.on_seeked = self._seeked
+            self.player.on_eos = self._end_of_track
+        except Exception as error:
+            print(f"MPRIS indisponível: {error}")
+            self.close()
+
+    def _name_lost(self, _connection, name):
+        print(f"Não foi possível registrar o serviço MPRIS {name}.")
+
+    def _emit_properties(self, interface_name, properties):
+        if not self.connection:
+            return
+        try:
+            self.connection.emit_signal(
+                None, self.OBJECT_PATH, "org.freedesktop.DBus.Properties",
+                "PropertiesChanged",
+                GLib.Variant("(sa{sv}as)", (interface_name, properties, [])),
+            )
+        except Exception as error:
+            print(f"Falha ao atualizar propriedades MPRIS: {error}")
+
+    def _metadata(self):
+        _position, duration = self.player.update_position_and_duration()
+        values = {
+            "mpris:trackid": GLib.Variant("o", self.track_id),
+            "xesam:title": GLib.Variant("s", self.title),
+            "xesam:artist": GLib.Variant("as", [self.artist]),
+            "xesam:album": GLib.Variant("s", "Loops"),
+            "xesam:url": GLib.Variant("s", self.track_url),
+            "mpris:length": GLib.Variant("x", max(0, int(duration * 1_000_000))),
+        }
+        if self.art_url:
+            values["mpris:artUrl"] = GLib.Variant("s", self.art_url)
+        return GLib.Variant("a{sv}", values)
+
+    def set_track(self, item, url, author, caption):
+        self.track_url = str(url or "")
+        self.title = str(caption or item.get("title") or item.get("name") or f"Vídeo de {author}")
+        self.artist = str(author or "Loops")
+        media = item.get("media") or item.get("video") or {}
+        if not isinstance(media, dict):
+            media = {}
+        art = media.get("thumbnail") or media.get("thumbnail_url") or item.get("thumbnail") or item.get("thumbnail_url") or ""
+        if art.startswith("/"):
+            art = f"https://{self.window.session.get('instance', DEFAULT_INSTANCE)}{art}"
+        self.art_url = art
+        safe_id = hashlib.sha256(str(item.get("id") or url or self.title).encode()).hexdigest()[:20]
+        self.track_id = f"/org/mpris/MediaPlayer2/Track/{safe_id}"
+        self._last_duration = -1
+        self._emit_properties("org.mpris.MediaPlayer2.Player", {
+            "Metadata": self._metadata(),
+            "CanGoNext": GLib.Variant("b", self._can_next()),
+            "CanGoPrevious": GLib.Variant("b", self.window.video_index > 0),
+        })
+
+    def _can_next(self):
+        return self.window.video_index + 1 < len(self.window.videos) or bool(self.window.feed_cursor)
+
+    def _playback_status(self):
+        if not self.track_url:
+            return "Stopped"
+        return "Playing" if self.player.playing else "Paused"
+
+    def refresh(self):
+        _position, duration = self.player.update_position_and_duration()
+        rounded_duration = int(duration * 1_000_000)
+        if rounded_duration != self._last_duration:
+            self._last_duration = rounded_duration
+            self._emit_properties("org.mpris.MediaPlayer2.Player", {"Metadata": self._metadata()})
+
+    def _playback_changed(self):
+        self._emit_properties("org.mpris.MediaPlayer2.Player", {
+            "PlaybackStatus": GLib.Variant("s", self._playback_status())
+        })
+
+    def sync_volume(self):
+        volume = 0.0 if self.player.playbin.get_property("mute") else self.player.volume
+        self._emit_properties("org.mpris.MediaPlayer2.Player", {
+            "Volume": GLib.Variant("d", volume)
+        })
+
+    def _seeked(self, position_sec):
+        if self.connection:
+            try:
+                self.connection.emit_signal(
+                    None, self.OBJECT_PATH, "org.mpris.MediaPlayer2.Player",
+                    "Seeked", GLib.Variant("(x)", (int(position_sec * 1_000_000),))
+                )
+            except Exception as error:
+                print(f"Falha no sinal MPRIS Seeked: {error}")
+
+    def _set_playing(self, playing):
+        self.player.set_playing(playing)
+        self.window.ctrl_play_btn.set_icon_name(
+            "media-playback-pause-symbolic" if playing else "media-playback-start-symbolic"
+        )
+        self.window.play_overlay_btn.set_visible(not playing)
+
+    def _next(self, direction):
+        videos = self.window.videos
+        if self.shuffle and len(videos) > 1:
+            choices = [i for i in range(len(videos)) if i != self.window.video_index]
+            self.window._show_video(random.choice(choices))
+        else:
+            self.window._show_video(self.window.video_index + direction)
+
+    def _end_of_track(self):
+        if self.loop_status == "Playlist":
+            self.window._show_video(self.window.video_index + 1)
+
+    def _method_call(self, _connection, _sender, _path, interface, method, parameters, invocation):
+        try:
+            if interface == "org.mpris.MediaPlayer2":
+                if method == "Raise":
+                    self.window.present()
+                elif method == "Quit":
+                    self.window.get_application().quit()
+            elif interface == "org.mpris.MediaPlayer2.Player":
+                args = parameters.unpack()
+                if method == "Play":
+                    self._set_playing(True)
+                elif method == "Pause":
+                    self._set_playing(False)
+                elif method == "PlayPause":
+                    self._set_playing(not self.player.playing)
+                elif method == "Stop":
+                    self._set_playing(False)
+                    self.player.seek(0)
+                elif method == "Next":
+                    self._next(1)
+                elif method == "Previous":
+                    self._next(-1)
+                elif method == "Seek":
+                    position, _duration = self.player.update_position_and_duration()
+                    self.player.seek(max(0, position + args[0] / 1_000_000))
+                elif method == "SetPosition":
+                    if args[0] == self.track_id:
+                        self.player.seek(max(0, args[1] / 1_000_000))
+                elif method == "OpenUri":
+                    self.track_url = str(args[0])
+                    self.title = self.track_url.rsplit("/", 1)[-1] or "Loops"
+                    self.artist = "Loops"
+                    safe_id = hashlib.sha256(self.track_url.encode()).hexdigest()[:20]
+                    self.track_id = f"/org/mpris/MediaPlayer2/Track/{safe_id}"
+                    self.player.load_uri(self.track_url, autoplay=True)
+                    self._emit_properties("org.mpris.MediaPlayer2.Player", {"Metadata": self._metadata()})
+                invocation.return_value(GLib.Variant("()", ()))
+            else:
+                invocation.return_dbus_error("org.freedesktop.DBus.Error.UnknownMethod", method)
+        except Exception as error:
+            invocation.return_dbus_error("org.mpris.MediaPlayer2.Player.Error.Failed", str(error))
+
+    def _get_property(self, _connection, _sender, _path, interface, name):
+        if interface == "org.mpris.MediaPlayer2":
+            root_values = {
+                "CanQuit": GLib.Variant("b", True),
+                "CanRaise": GLib.Variant("b", True),
+                "HasTrackList": GLib.Variant("b", False),
+                "Identity": GLib.Variant("s", APP_NAME),
+                "DesktopEntry": GLib.Variant("s", APP_ID),
+                "SupportedUriSchemes": GLib.Variant("as", ["file", "http", "https"]),
+                "SupportedMimeTypes": GLib.Variant("as", ["video/mp4", "video/webm", "video/ogg"]),
+            }
+            return root_values.get(name)
+
+        position, duration = self.player.update_position_and_duration()
+        player_values = {
+            "PlaybackStatus": GLib.Variant("s", self._playback_status()),
+            "LoopStatus": GLib.Variant("s", self.loop_status),
+            "Rate": GLib.Variant("d", 1.0),
+            "Shuffle": GLib.Variant("b", self.shuffle),
+            "Metadata": self._metadata(),
+            "Volume": GLib.Variant("d", 0.0 if self.player.playbin.get_property("mute") else self.player.volume),
+            "Position": GLib.Variant("x", max(0, int(position * 1_000_000))),
+            "MinimumRate": GLib.Variant("d", 1.0),
+            "MaximumRate": GLib.Variant("d", 1.0),
+            "CanGoNext": GLib.Variant("b", self._can_next()),
+            "CanGoPrevious": GLib.Variant("b", self.window.video_index > 0),
+            "CanPlay": GLib.Variant("b", bool(self.track_url)),
+            "CanPause": GLib.Variant("b", bool(self.track_url)),
+            "CanSeek": GLib.Variant("b", duration > 0),
+            "CanControl": GLib.Variant("b", True),
+        }
+        return player_values.get(name)
+
+    def _set_property(self, _connection, _sender, _path, interface, name, value):
+        if interface != "org.mpris.MediaPlayer2.Player":
+            return False
+        unpacked = value.unpack()
+        if name == "LoopStatus" and unpacked in ("None", "Track", "Playlist"):
+            self.loop_status = unpacked
+            self.player.loop = unpacked == "Track"
+            self.player.on_eos = self._end_of_track
+        elif name == "Shuffle":
+            self.shuffle = bool(unpacked)
+        elif name == "Volume":
+            self.player.set_volume(unpacked)
+            self.player.set_muted(self.player.volume == 0.0)
+            self.sync_volume()
+            pref = load_preferences()
+            pref["video_muted"] = self.player.volume == 0.0
+            save_preferences(pref)
+            self.window.ctrl_volume_btn.set_icon_name(
+                "audio-volume-muted-symbolic" if self.player.volume == 0.0 else "audio-volume-high-symbolic"
+            )
+        else:
+            return False
+        if name != "Volume":
+            self._emit_properties(interface, {name: value})
+        return True
+
+    def close(self):
+        if self.owner_id:
+            Gio.bus_unown_name(self.owner_id)
+            self.owner_id = 0
+        if self.connection:
+            for registration_id in self.registration_ids:
+                try:
+                    self.connection.unregister_object(registration_id)
+                except Exception:
+                    pass
+            self.registration_ids.clear()
+            self.connection = None
 
 
 # ==============================================================================
@@ -587,6 +997,12 @@ class LoopsWindow(Adw.ApplicationWindow):
         self.data_pages = {}
         self.notification_views = {}
         self.notifications_page = None
+        self.notification_poll_timer_id = None
+        self.notification_poll_in_flight = False
+        self.notification_snapshot_ready = False
+        self.notification_known_ids = set()
+        self.notification_known_order = []
+        self.notification_badge_count = 0
         self.conversation_by_row = {}
         self.progress_timer_id = None
         self.create_player = None
@@ -595,6 +1011,8 @@ class LoopsWindow(Adw.ApplicationWindow):
         self._build_header()
         self._build_main_layout()
         self._setup_keyboard_shortcuts()
+        self._setup_navigation_gestures()
+        self.mpris = MprisService(self)
 
         # Connect window close
         self.connect("close-request", self._on_close_request)
@@ -603,6 +1021,7 @@ class LoopsWindow(Adw.ApplicationWindow):
         self.progress_timer_id = GLib.timeout_add(250, self._on_progress_tick)
 
         if self.session and self.session.get("access_token"):
+            self._start_notification_polling()
             self.show_feed()
         else:
             self.show_login()
@@ -611,6 +1030,9 @@ class LoopsWindow(Adw.ApplicationWindow):
         if self.progress_timer_id:
             GLib.source_remove(self.progress_timer_id)
             self.progress_timer_id = None
+        self._stop_notification_polling()
+        if getattr(self, "mpris", None):
+            self.mpris.close()
         if hasattr(self, "player") and self.player:
             self.player.stop()
         if self.create_player:
@@ -734,6 +1156,7 @@ class LoopsWindow(Adw.ApplicationWindow):
             ("camera-video-symbolic", "Create", lambda: self._show_page("create")),
             ("mail-unread-symbolic", "Messages", lambda: self._open_data_page("messages", "Mensagens", "/api/v1/dm/conversations")),
             ("preferences-system-notifications-symbolic", "Notifications", self._open_notifications_page),
+            ("", "Loops Studio", self._open_studio_page),
             ("system-users-symbolic", "Following", self._open_following_suggestions_page),
             ("avatar-default-symbolic", "Profile", lambda: self._open_profile_view()),
             ("emblem-system-symbolic", "Settings", lambda: self._show_page("settings")),
@@ -742,13 +1165,44 @@ class LoopsWindow(Adw.ApplicationWindow):
 
         self.dock_buttons = {}
         for icon_name, tooltip, callback in items:
-            btn = Gtk.Button(icon_name=icon_name, tooltip_text=tooltip)
+            btn = Gtk.Button(tooltip_text=tooltip)
             btn.add_css_class("dock-btn")
+            if tooltip == "Notifications":
+                icon_overlay = Gtk.Overlay()
+                icon_overlay.set_child(Gtk.Image.new_from_icon_name(icon_name))
+                self.notification_badge_label = Gtk.Label()
+                self.notification_badge_label.add_css_class("notification-count-badge")
+                self.notification_badge_label.set_halign(Gtk.Align.END)
+                self.notification_badge_label.set_valign(Gtk.Align.START)
+                self.notification_badge_label.set_margin_top(1)
+                self.notification_badge_label.set_margin_end(1)
+                self.notification_badge_label.set_can_target(False)
+                self.notification_badge_label.set_visible(False)
+                icon_overlay.add_overlay(self.notification_badge_label)
+                btn.set_child(icon_overlay)
+            elif tooltip == "Loops Studio":
+                icon = Gtk.DrawingArea(content_width=20, content_height=20)
+                icon.set_draw_func(self._draw_studio_dock_icon)
+                btn.set_child(icon)
+            else:
+                btn.set_icon_name(icon_name)
             btn.connect("clicked", lambda _b, cb=callback: cb())
             self.left_dock.append(btn)
             self.dock_buttons[tooltip] = btn
 
         self.dock_buttons["Home"].add_css_class("active")
+
+    @staticmethod
+    def _draw_studio_dock_icon(_area, cr, width, height, _data=None):
+        cr.set_line_width(2.0)
+        cr.set_line_cap(1)
+        cr.set_line_join(1)
+        cr.move_to(width * 0.10, height * 0.60)
+        cr.curve_to(width * 0.28, height * 0.60, width * 0.27, height * 0.30, width * 0.45, height * 0.30)
+        cr.curve_to(width * 0.62, height * 0.30, width * 0.58, height * 0.78, width * 0.75, height * 0.72)
+        cr.curve_to(width * 0.85, height * 0.69, width * 0.86, height * 0.42, width * 0.96, height * 0.42)
+        cr.set_source_rgba(0.94, 0.17, 0.34, 1.0)
+        cr.stroke()
 
     def _set_active_dock_button(self, name):
         for btn_name, btn in self.dock_buttons.items():
@@ -756,6 +1210,186 @@ class LoopsWindow(Adw.ApplicationWindow):
                 btn.add_css_class("active")
             else:
                 btn.remove_css_class("active")
+
+    def _update_notification_badge(self, count):
+        self.notification_badge_count = max(0, int(count or 0))
+        label = getattr(self, "notification_badge_label", None)
+        if not label:
+            return
+        if self.notification_badge_count:
+            label.set_text("99+" if self.notification_badge_count > 99 else str(self.notification_badge_count))
+            label.set_visible(True)
+        else:
+            label.set_visible(False)
+
+    def _start_notification_polling(self):
+        if not self.session or not self.session.get("access_token"):
+            return
+        if self.notification_poll_timer_id is None:
+            self._poll_notifications()
+            # The Loops API exposes a badge-count endpoint but no desktop event
+            # stream, so poll often enough to feel immediate without a tight loop.
+            self.notification_poll_timer_id = GLib.timeout_add_seconds(
+                12, self._notification_poll_tick
+            )
+
+    def _stop_notification_polling(self):
+        if self.notification_poll_timer_id is not None:
+            GLib.source_remove(self.notification_poll_timer_id)
+            self.notification_poll_timer_id = None
+
+    def _notification_poll_tick(self):
+        if not self.session or not self.session.get("access_token"):
+            self.notification_poll_timer_id = None
+            return GLib.SOURCE_REMOVE
+        self._poll_notifications()
+        return GLib.SOURCE_CONTINUE
+
+    def _poll_notifications(self):
+        if self.notification_poll_in_flight or not self.session:
+            return
+        self.notification_poll_in_flight = True
+        session = dict(self.session)
+
+        def worker():
+            count = None
+            items = None
+            error = None
+            try:
+                count_payload = soup_json(
+                    "GET",
+                    f"https://{session['instance']}/api/v1/account/notifications/count",
+                    token=session["access_token"],
+                )
+                count_data = count_payload.get("data") if isinstance(count_payload, dict) else None
+                if not isinstance(count_data, dict) and isinstance(count_payload, dict):
+                    count_data = count_payload
+                count = int((count_data or {}).get("unread_count") or 0)
+
+                notification_payload = soup_json(
+                    "GET",
+                    f"https://{session['instance']}/api/v1/account/notifications",
+                    token=session["access_token"],
+                )
+                items, _cursor = payload_items_and_cursor(
+                    notification_payload,
+                    keys=("data", "notifications", "items"),
+                )
+            except Exception as fetch_error:
+                error = str(fetch_error)
+            GLib.idle_add(
+                self._notification_poll_done,
+                count,
+                items,
+                error,
+                session.get("access_token"),
+            )
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _notification_poll_done(self, count, items, error, access_token):
+        self.notification_poll_in_flight = False
+        if not self.session or self.session.get("access_token") != access_token:
+            return GLib.SOURCE_REMOVE
+        if count is not None:
+            self._update_notification_badge(count)
+
+        if items is None:
+            if error:
+                print(f"Notification polling failed: {error}")
+            return GLib.SOURCE_REMOVE
+
+        items = [item for item in items if isinstance(item, dict)]
+        if not self.notification_snapshot_ready:
+            # Establish a baseline at launch so existing unread items do not
+            # trigger a burst of stale desktop alerts.
+            self.notification_known_order = [
+                str(item["id"]) for item in items if item.get("id") is not None
+            ]
+            self.notification_known_ids = set(self.notification_known_order)
+            self.notification_snapshot_ready = True
+            return GLib.SOURCE_REMOVE
+
+        new_items = [
+            item for item in items
+            if item.get("id") is not None
+            and str(item["id"]) not in self.notification_known_ids
+            and not item.get("read_at")
+        ]
+        for item in items:
+            if item.get("id") is None:
+                continue
+            notification_id = str(item["id"])
+            if notification_id not in self.notification_known_ids:
+                self.notification_known_ids.add(notification_id)
+                self.notification_known_order.append(notification_id)
+        while len(self.notification_known_order) > 500:
+            stale_id = self.notification_known_order.pop(0)
+            self.notification_known_ids.discard(stale_id)
+
+        # Items are returned newest-first by the account notification endpoint.
+        for item in reversed(new_items):
+            self._show_desktop_notification(item)
+        return GLib.SOURCE_REMOVE
+
+    def _show_desktop_notification(self, item):
+        notification_type = str(item.get("type") or "")
+        actor = item.get("actor") or item.get("account") or item.get("user") or {}
+        if not isinstance(actor, dict):
+            actor = {}
+        actor_name = (
+            actor.get("display_name")
+            or actor.get("name")
+            or actor.get("username")
+            or "Alguém"
+        )
+        username = actor.get("username")
+        display_actor = f"@{username}" if username else actor_name
+
+        like_types = {"video.like", "comment.like", "commentReply.like"}
+        follower_types = {"new_follower"}
+        comment_types = {"video.comment", "video.commentReply", "commentReply"}
+        if notification_type.startswith("system"):
+            title = str(item.get("title") or "Aviso do Loops")
+            detail = str(item.get("message") or item.get("body") or item.get("content") or item.get("description") or "Você recebeu um aviso oficial.")
+        elif notification_type in like_types:
+            title = "Nova curtida"
+            detail = "curtiu seu comentário." if notification_type != "video.like" else "curtiu seu vídeo."
+        elif notification_type in follower_types:
+            title = "Novo seguidor"
+            detail = "começou a seguir você."
+        elif notification_type in comment_types:
+            title = "Novo comentário"
+            detail = (
+                "respondeu ao seu comentário."
+                if notification_type == "video.commentReply"
+                else "comentou no seu vídeo."
+            )
+            comment_text = item.get("comment_text") or item.get("content") or item.get("comment")
+            if isinstance(comment_text, dict):
+                comment_text = (
+                    comment_text.get("content")
+                    or comment_text.get("text")
+                    or comment_text.get("caption")
+                )
+            if comment_text:
+                detail = str(comment_text).strip()
+        else:
+            return
+
+        if notification_type in comment_types and comment_text:
+            body = f"{display_actor}: {detail}"
+        elif notification_type.startswith("system"):
+            body = str(detail)
+        else:
+            body = f"{display_actor} {detail}"
+        if len(body) > 240:
+            body = body[:237] + "…"
+        notification = Gio.Notification.new(title)
+        notification.set_body(body)
+        notification.set_default_action("app.open-notifications")
+        notification_id = str(item.get("id") or secrets.token_hex(8))
+        self.get_application().send_notification(f"loops-{notification_id}", notification)
 
     # --------------------------------------------------------------------------
     # Center Video Player Area (Zero Glitch)
@@ -1123,6 +1757,7 @@ class LoopsWindow(Adw.ApplicationWindow):
 
     def show_feed(self):
         self.main_stack.set_visible_child_name("workspace")
+        self._start_notification_polling()
         self._show_feed_page()
         self._load_feed()
 
@@ -1321,6 +1956,18 @@ class LoopsWindow(Adw.ApplicationWindow):
         self.account_info_label.add_css_class("heading")
         box.append(self.account_info_label)
 
+        account_title = Gtk.Label(label="Conta e privacidade", xalign=0)
+        account_title.add_css_class("heading")
+        box.append(account_title)
+        edit_profile_button = Gtk.Button(label="Editar perfil")
+        edit_profile_button.set_halign(Gtk.Align.FILL)
+        edit_profile_button.connect("clicked", lambda *_: self._open_profile_editor())
+        box.append(edit_profile_button)
+        privacy_button = Gtk.Button(label="Privacidade e segurança")
+        privacy_button.set_halign(Gtk.Align.FILL)
+        privacy_button.connect("clicked", lambda *_: self._open_privacy_settings())
+        box.append(privacy_button)
+
         theme_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
         lbl_theme = Gtk.Label(label="Tema / Aparência", xalign=0, hexpand=True)
         self.theme_choice = Gtk.DropDown.new_from_strings(["Usar o sistema", "Claro", "Escuro"])
@@ -1328,6 +1975,33 @@ class LoopsWindow(Adw.ApplicationWindow):
         theme_row.append(lbl_theme)
         theme_row.append(self.theme_choice)
         box.append(theme_row)
+
+        translation_title = Gtk.Label(label="Tradução local de comentários", xalign=0)
+        translation_title.add_css_class("heading")
+        box.append(translation_title)
+        translation_description = Gtk.Label(
+            label=(
+                "Detecta o idioma automaticamente e traduz somente quando você pedir. "
+                "O Argos Translate processa no aparelho; o modelo de cada par é baixado "
+                "uma vez e fica salvo para uso offline."
+            ),
+            xalign=0,
+            wrap=True,
+        )
+        translation_description.add_css_class("dim-label")
+        box.append(translation_description)
+
+        language_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        language_label = Gtk.Label(label="Traduzir para", xalign=0, hexpand=True)
+        self.translation_language_choice = Gtk.DropDown.new_from_strings(
+            [label for _code, label in TRANSLATION_LANGUAGES]
+        )
+        self.translation_language_choice.connect(
+            "notify::selected", self._save_translation_language
+        )
+        language_row.append(language_label)
+        language_row.append(self.translation_language_choice)
+        box.append(language_row)
 
         logout_btn = Gtk.Button(label="Sair desta conta")
         logout_btn.add_css_class("destructive-action")
@@ -1347,6 +2021,20 @@ class LoopsWindow(Adw.ApplicationWindow):
         theme = settings.get("theme", "system")
         idx = {"system": 0, "light": 1, "dark": 2}.get(theme, 0)
         self.theme_choice.set_selected(idx)
+        target_language = settings.get("translation_language", "pt")
+        language_idx = next(
+            (i for i, (code, _label) in enumerate(TRANSLATION_LANGUAGES) if code == target_language),
+            0,
+        )
+        self.translation_language_choice.set_selected(language_idx)
+
+    def _save_translation_language(self, *_args):
+        selected = self.translation_language_choice.get_selected()
+        if selected >= len(TRANSLATION_LANGUAGES):
+            return
+        pref = load_preferences()
+        pref["translation_language"] = TRANSLATION_LANGUAGES[selected][0]
+        save_preferences(pref)
 
     def _save_theme(self, *_args):
         selected = self.theme_choice.get_selected()
@@ -1361,6 +2049,103 @@ class LoopsWindow(Adw.ApplicationWindow):
             "dark": Adw.ColorScheme.FORCE_DARK,
         }.get(theme, Adw.ColorScheme.DEFAULT))
 
+    def _setup_navigation_gestures(self):
+        """Use horizontal two-finger trackpad scrolls for page history."""
+        self._navigation_back_stack = []
+        self._navigation_forward_stack = []
+        self._navigation_suppress_history = False
+        self._navigation_scroll_delta = 0.0
+        self._navigation_gesture = Gtk.EventControllerScroll.new(
+            Gtk.EventControllerScrollFlags.BOTH_AXES
+            | Gtk.EventControllerScrollFlags.KINETIC
+        )
+        self._navigation_gesture.connect("scroll", self._on_navigation_scroll)
+        self._navigation_gesture.connect("scroll-end", self._on_navigation_scroll_end)
+        self._navigation_gesture.connect("decelerate", self._on_navigation_decelerate)
+        self._navigation_gesture.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        self.content_stack.add_controller(self._navigation_gesture)
+        self._navigation_current_page = self.content_stack.get_visible_child_name()
+        self.content_stack.connect("notify::visible-child-name", self._on_visible_page_changed)
+
+    def _on_visible_page_changed(self, stack, _property):
+        name = stack.get_visible_child_name()
+        previous = self._navigation_current_page
+        self._navigation_current_page = name
+        if self._navigation_suppress_history or not previous or not name or previous == name:
+            return
+        self._navigation_back_stack.append(previous)
+        if len(self._navigation_back_stack) > 80:
+            del self._navigation_back_stack[:-80]
+        self._navigation_forward_stack.clear()
+
+    def _on_navigation_scroll(self, _controller, dx, dy):
+        # Ignore vertical wheel/trackpad movement; feed videos keep their own
+        # vertical paging gesture. Horizontal streams stay unconsumed so nested
+        # horizontal carousels continue to scroll normally.
+        if abs(dx) <= max(0.01, abs(dy) * 1.15):
+            return False
+        self._navigation_scroll_delta += dx
+        return False
+
+    def _on_navigation_scroll_end(self, controller):
+        delta = self._navigation_scroll_delta
+        self._navigation_scroll_delta = 0.0
+        try:
+            unit = controller.get_unit()
+        except Exception:
+            unit = None
+        surface_unit = getattr(getattr(Gdk, "ScrollUnit", None), "SURFACE", None)
+        threshold = 55.0 if surface_unit is not None and unit == surface_unit else 1.25
+        if abs(delta) < threshold:
+            return
+        # In GTK scroll deltas describe content movement: a leftward delta is a
+        # rightward finger swipe, which is the conventional Back gesture.
+        self._navigate_history(-1 if delta < 0 else 1)
+
+    def _on_navigation_decelerate(self, _controller, _velocity_x, _velocity_y):
+        # Some touchpads emit deceleration instead of scroll-end at gesture end.
+        self._on_navigation_scroll_end(self._navigation_gesture)
+
+    def _navigate_history(self, direction):
+        source = self._navigation_back_stack if direction < 0 else self._navigation_forward_stack
+        destination = self._navigation_forward_stack if direction < 0 else self._navigation_back_stack
+        if not source:
+            return False
+        target = source.pop()
+        current = self.content_stack.get_visible_child_name()
+        if current and current != target:
+            destination.append(current)
+        self._navigation_suppress_history = True
+        try:
+            if target == "feed":
+                self._show_feed_page()
+            else:
+                self._show_page(target)
+            self._sync_dock_to_page(target)
+            self._navigation_current_page = target
+        finally:
+            self._navigation_suppress_history = False
+        return True
+
+    def _sync_dock_to_page(self, name):
+        if name == "feed":
+            dock_name = "Home"
+        elif name.startswith("profile_"):
+            dock_name = "Profile"
+        else:
+            dock_name = {
+                "explore_full": "Explore",
+                "search_view": "Search",
+                "following_suggestions": "Following",
+                "notifications": "Notifications",
+                "studio": "Loops Studio",
+                "messages": "Messages",
+                "create": "Create",
+                "settings": "Settings",
+            }.get(name)
+        if dock_name:
+            self._set_active_dock_button(dock_name)
+
     def _show_page(self, name):
         if hasattr(self, "player") and self.player:
             self.player.set_playing(False)
@@ -1372,6 +2157,7 @@ class LoopsWindow(Adw.ApplicationWindow):
             "create": "Create",
             "settings": "Settings",
             "notifications": "Notifications",
+            "studio": "Loops Studio",
         }
         if name in dock_map:
             self._set_active_dock_button(dock_map[name])
@@ -1589,6 +2375,8 @@ class LoopsWindow(Adw.ApplicationWindow):
             self.player.set_playing(False)
             self.play_overlay_btn.set_visible(False)
 
+        if getattr(self, "mpris", None):
+            self.mpris.set_track(item, url or "", author, caption)
         self._update_interaction_panel(item, author)
         self._load_comments(item)
 
@@ -1605,6 +2393,8 @@ class LoopsWindow(Adw.ApplicationWindow):
         pref["video_muted"] = muted
         save_preferences(pref)
         self.player.set_muted(muted)
+        if getattr(self, "mpris", None):
+            self.mpris.sync_volume()
         self.ctrl_volume_btn.set_icon_name(
             "audio-volume-muted-symbolic" if muted else "audio-volume-high-symbolic"
         )
@@ -1618,6 +2408,8 @@ class LoopsWindow(Adw.ApplicationWindow):
             self.progress_scale.set_value(pos)
             self.lbl_time_pos.set_text(self._format_seconds(pos))
             self.lbl_time_dur.set_text(self._format_seconds(dur))
+        if getattr(self, "mpris", None):
+            self.mpris.refresh()
         return True
 
     def _on_scale_change_value(self, _scale, _scroll, value):
@@ -1906,29 +2698,58 @@ class LoopsWindow(Adw.ApplicationWindow):
                 lbl_text.add_css_class("comment-text")
                 details_box.append(lbl_text)
 
-            # GIF/media attachment (klipy)
-            media_list = comment.get("media") or []
-            if media_list and isinstance(media_list, list):
-                m = media_list[0]
-                gif_item = m.get("item") or m.get("gif") or m
-                full = gif_item.get("full") or {}
-                preview = gif_item.get("preview") or {}
-                webm = gif_item.get("webm") or {}
-                mp4 = gif_item.get("mp4") or {}
-                gif_url = (
-                    full.get("url")
-                    or m.get("url")
-                    or preview.get("url")
-                    or ""
+                translation_button = Gtk.Button(label="Traduzir")
+                translation_button.add_css_class("flat")
+                translation_button.set_halign(Gtk.Align.START)
+                translation_button.set_tooltip_text("Traduzir este comentário localmente")
+                translation_result = Gtk.Label(xalign=0, wrap=True, selectable=True)
+                translation_result.add_css_class("comment-translation")
+                translation_result.set_visible(False)
+                translation_state = {"result": None}
+                translation_button.connect(
+                    "clicked",
+                    lambda button, source=text, result=translation_result, state=translation_state:
+                    self._translate_comment_clicked(button, source, result, state),
                 )
-                video_url = webm.get("url") or mp4.get("url") or ""
-                if gif_url or video_url:
-                    gif_view = IMAGE_CACHE.make_animated_media(
-                        gif_url,
-                        width=140,
-                        height=140,
-                        fallback_video_url=video_url,
-                    )
+                details_box.append(translation_button)
+                details_box.append(translation_result)
+
+            # Loops can return media as a list, a single object, or nested under
+            # `item`/`gif`; normalize these forms before creating the preview.
+            media = (
+                comment.get("media")
+                or comment.get("media_attachments")
+                or comment.get("attachments")
+                or comment.get("gif")
+                or []
+            )
+            if isinstance(media, (dict, str)):
+                media = [media]
+            if isinstance(media, list):
+                for attachment in media:
+                    if not isinstance(attachment, dict):
+                        gif_url, video_url = self._comment_gif_urls(attachment)
+                        mime = "video/webm" if video_url.lower().split("?", 1)[0].endswith(".webm") else "video/mp4"
+                    elif attachment.get("provider") == "klipy" and attachment.get("url"):
+                        gif_url = attachment.get("url")
+                        video_url = gif_url if (attachment.get("mime") or "").lower().startswith("video/") else ""
+                        mime = attachment.get("mime") or "image/gif"
+                    else:
+                        gif_url, video_url = self._comment_gif_urls(attachment)
+                        mime = "video/webm" if video_url.lower().split("?", 1)[0].endswith(".webm") else "video/mp4"
+                    if not gif_url and not video_url:
+                        continue
+                    if video_url:
+                        gif_view = IMAGE_CACHE.make_autoplay_video(
+                            video_url, mime=mime, width=140, height=140
+                        )
+                    else:
+                        gif_view = IMAGE_CACHE.make_animated_media(
+                            gif_url,
+                            width=140,
+                            height=140,
+                            allow_video_fallback=False,
+                        )
                     gif_view.set_margin_top(4)
                     details_box.append(gif_view)
 
@@ -1951,6 +2772,104 @@ class LoopsWindow(Adw.ApplicationWindow):
             card.append(like_btn)
 
             self.comments_box.append(card)
+
+    def _translate_comment_clicked(self, button, original_text, result_label, state):
+        if state.get("result") is not None:
+            visible = not result_label.get_visible()
+            result_label.set_visible(visible)
+            button.set_label("Ocultar tradução" if visible else "Ver tradução")
+            return
+        if not button.get_sensitive():
+            return
+
+        target_code = load_preferences().get("translation_language", "pt")
+        button.set_sensitive(False)
+        button.set_label("Traduzindo localmente…")
+        result_label.set_text("Reconhecendo o idioma e preparando o modelo offline…")
+        result_label.set_visible(True)
+        threading.Thread(
+            target=self._translate_comment_worker,
+            args=(button, original_text, result_label, state, target_code),
+            daemon=True,
+        ).start()
+
+    def _translate_comment_worker(self, button, original_text, result_label, state, target_code):
+        try:
+            model_data = Path(GLib.get_user_data_dir()) / "loops" / "translation" / "argos"
+            translated, source_code = translate_comment_locally(
+                original_text, target_code, model_data
+            )
+            GLib.idle_add(
+                self._finish_comment_translation,
+                button,
+                result_label,
+                state,
+                translated,
+                source_code,
+                target_code,
+                None,
+            )
+        except Exception as error:
+            GLib.idle_add(
+                self._finish_comment_translation,
+                button,
+                result_label,
+                state,
+                None,
+                None,
+                target_code,
+                str(error),
+            )
+
+    def _finish_comment_translation(
+        self, button, result_label, state, translated, source_code, target_code, error
+    ):
+        button.set_sensitive(True)
+        if error:
+            result_label.set_text(error)
+            button.set_label("Tentar novamente")
+            return GLib.SOURCE_REMOVE
+
+        labels = dict(TRANSLATION_LANGUAGES)
+        source_name = labels.get(source_code, source_code)
+        target_name = labels.get(target_code, target_code)
+        if translated is None:
+            result_label.set_text(f"Este comentário já está em {target_name}.")
+        else:
+            result_label.set_text(f"{source_name} → {target_name}: {translated}")
+        state["result"] = result_label.get_text()
+        button.set_label("Ocultar tradução")
+        return GLib.SOURCE_REMOVE
+
+    @staticmethod
+    def _comment_gif_urls(media):
+        """Extract playable and image URLs from Loops/Klipy comment media."""
+        video_urls = []
+        image_urls = []
+        seen = set()
+
+        def visit(value, key=""):
+            if isinstance(value, str):
+                url = value.strip()
+                if not url.startswith(("https://", "http://")) or url in seen:
+                    return
+                seen.add(url)
+                lowered_key = key.lower()
+                lowered_url = url.lower().split("?", 1)[0]
+                if any(tag in lowered_key for tag in ("webm", "mp4", "video")) or lowered_url.endswith((".webm", ".mp4", ".m4v")):
+                    video_urls.append(url)
+                else:
+                    image_urls.append(url)
+                return
+            if isinstance(value, dict):
+                for child_key, child in value.items():
+                    visit(child, f"{key}.{child_key}" if key else str(child_key))
+            elif isinstance(value, (list, tuple)):
+                for child in value:
+                    visit(child, key)
+
+        visit(media)
+        return (image_urls[0] if image_urls else "", video_urls[0] if video_urls else "")
 
     def _update_comment_like_button(self, button, liked, count):
         label_text = f"♥ {count}" if liked else (f"♡ {count}" if count > 0 else "♡")
@@ -2304,6 +3223,18 @@ class LoopsWindow(Adw.ApplicationWindow):
         else:
             follow_btn = None
             msg_btn = None
+            self_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            self_actions.set_halign(Gtk.Align.CENTER)
+            self_actions.set_margin_bottom(8)
+            edit_profile = Gtk.Button(label="Editar perfil")
+            edit_profile.add_css_class("profile-action-btn")
+            edit_profile.connect("clicked", lambda *_: self._open_profile_editor())
+            studio = Gtk.Button(label="Loops Studio")
+            studio.add_css_class("profile-action-btn")
+            studio.connect("clicked", lambda *_: self._open_studio_page())
+            self_actions.append(edit_profile)
+            self_actions.append(studio)
+            body.append(self_actions)
 
         # ── Tab bar ──────────────────────────────────────────────────────────────
         tab_sep = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
@@ -2342,7 +3273,7 @@ class LoopsWindow(Adw.ApplicationWindow):
             return flow
 
         if is_self:
-            tab_defs = [("Vídeos", "videos"), ("Curtidas", "liked")]
+            tab_defs = [("Vídeos", "videos"), ("Curtidas", "liked"), ("Salvos", "saved")]
         else:
             tab_defs = [("Vídeos", "videos"), ("Populares", "popular")]
 
@@ -2366,6 +3297,7 @@ class LoopsWindow(Adw.ApplicationWindow):
                     b.add_css_class("active")
                 else:
                     b.remove_css_class("active")
+            GLib.idle_add(profile_pagination["load_more"], scroll.get_vadjustment())
 
         for btn, key in tab_btns:
             btn.connect("clicked", lambda _b, k=key: switch_tab(k))
@@ -2380,38 +3312,44 @@ class LoopsWindow(Adw.ApplicationWindow):
             if is_self
             else f"/api/v1/feed/account/{urllib.parse.quote(str(account_id))}"
         )
-        profile_pagination = {"cursor": None, "loading": False}
+        profile_pagination = {"cursors": {}, "loading": None}
 
-        def profile_page_loaded(videos_page, next_cursor, error):
-            profile_pagination["loading"] = False
+        def profile_page_loaded(tab_key, videos_page, next_cursor, error):
+            profile_pagination["loading"] = None
             if error:
-                print(f"Error loading more profile videos: {error}")
+                print(f"Error loading more profile {tab_key}: {error}")
                 return
-            profile_pagination["cursor"] = next_cursor
-            self._append_profile_video_cards(videos_page, flows.get("videos"))
+            profile_pagination["cursors"][tab_key] = next_cursor
+            self._append_profile_video_cards(videos_page, flows.get(tab_key))
             GLib.idle_add(profile_pagination["load_more"], scroll.get_vadjustment())
 
         def load_profile_page(adjustment):
+            tab_key = tabs_stack.get_visible_child_name()
+            route = {
+                "videos": profile_route,
+                "liked": "/api/v1/account/videos/likes",
+                "saved": "/api/v1/account/favourites",
+            }.get(tab_key)
+            cursor = profile_pagination["cursors"].get(tab_key)
             if (
-                profile_pagination["loading"]
-                or not profile_pagination["cursor"]
-                or tabs_stack.get_visible_child_name() != "videos"
+                profile_pagination["loading"] is not None
+                or not cursor
+                or not route
             ):
                 return
             remaining = adjustment.get_upper() - (adjustment.get_value() + adjustment.get_page_size())
             if remaining >= 320:
                 return
-            profile_pagination["loading"] = True
-            cursor = profile_pagination["cursor"]
+            profile_pagination["loading"] = tab_key
 
             def worker():
                 try:
-                    url = f"https://{self.session['instance']}{profile_route}?cursor={urllib.parse.quote(str(cursor))}"
+                    url = f"https://{self.session['instance']}{route}?cursor={urllib.parse.quote(str(cursor))}"
                     payload = soup_json("GET", url, token=self.session["access_token"])
                     videos_page, next_cursor = payload_items_and_cursor(payload)
-                    GLib.idle_add(profile_page_loaded, videos_page, next_cursor, None)
+                    GLib.idle_add(profile_page_loaded, tab_key, videos_page, next_cursor, None)
                 except Exception as error:
-                    GLib.idle_add(profile_page_loaded, [], None, str(error))
+                    GLib.idle_add(profile_page_loaded, tab_key, [], None, str(error))
 
             threading.Thread(target=worker, daemon=True).start()
 
@@ -2448,10 +3386,18 @@ class LoopsWindow(Adw.ApplicationWindow):
                             f"https://{self.session['instance']}/api/v1/account/videos/likes",
                             token=self.session["access_token"],
                         )
-                        liked_videos = liked_payload.get("data") or []
+                        liked_videos, liked_cursor = payload_items_and_cursor(liked_payload)
                     except Exception:
-                        liked_videos = []
-                    saved_videos = []
+                        liked_videos, liked_cursor = [], None
+                    try:
+                        saved_payload = soup_json(
+                            "GET",
+                            f"https://{self.session['instance']}/api/v1/account/favourites",
+                            token=self.session["access_token"],
+                        )
+                        saved_videos, saved_cursor = payload_items_and_cursor(saved_payload)
+                    except Exception:
+                        saved_videos, saved_cursor = [], None
                 else:
                     acc_info = soup_json(
                         "GET",
@@ -2465,6 +3411,8 @@ class LoopsWindow(Adw.ApplicationWindow):
                     )
                     liked_videos = []
                     saved_videos = []
+                    liked_cursor = None
+                    saved_cursor = None
 
                 user_data = acc_info.get("data") or acc_info
                 videos, video_cursor = payload_items_and_cursor(vids_payload)
@@ -2489,6 +3437,8 @@ class LoopsWindow(Adw.ApplicationWindow):
                     follow_btn,
                     account_id,
                     video_cursor,
+                    liked_cursor,
+                    saved_cursor,
                     profile_pagination,
                 )
             except Exception as e:
@@ -2597,7 +3547,8 @@ class LoopsWindow(Adw.ApplicationWindow):
         self, user_data, videos, liked_videos, saved_videos, is_self,
         avatar_box, banner_pic, lbl_name, lbl_username, lbl_bio, lbl_website,
         lbl_videos_stat, lbl_followers_stat, lbl_likes_stat,
-        flows, follow_btn, account_id, video_cursor=None, profile_pagination=None,
+        flows, follow_btn, account_id, video_cursor=None, liked_cursor=None,
+        saved_cursor=None, profile_pagination=None,
     ):
         # Banner
         banner_url = user_data.get("header") or user_data.get("banner") or ""
@@ -2668,7 +3619,7 @@ class LoopsWindow(Adw.ApplicationWindow):
         # Fill video tab flows and preserve the cursor for scroll pagination.
         self._append_profile_video_cards(videos, flows.get("videos"))
         if profile_pagination is not None:
-            profile_pagination["cursor"] = video_cursor
+            profile_pagination["cursors"].update({"videos": video_cursor, "liked": liked_cursor, "saved": saved_cursor})
             GLib.idle_add(profile_pagination["load_more"], profile_pagination["adjustment"])
 
         # Liked tab
@@ -3180,6 +4131,7 @@ class LoopsWindow(Adw.ApplicationWindow):
             ("likes", "Curtidas", "videoLike"),
             ("followers", "Quem me seguiu", "followers"),
             ("comments", "Comentários", "comments"),
+            ("system", "Sistema", "system"),
         )
         if self.notifications_page is None:
             page = self._make_subpage("Notificações")
@@ -3298,6 +4250,7 @@ class LoopsWindow(Adw.ApplicationWindow):
             actor = item.get("actor") or item.get("account") or item.get("user") or {}
             if not isinstance(actor, dict):
                 actor = {}
+            is_system = category == "system"
             row_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
             row_box.set_margin_start(12)
             row_box.set_margin_end(12)
@@ -3307,11 +4260,12 @@ class LoopsWindow(Adw.ApplicationWindow):
                 unread_dot = Gtk.Label(label="●")
                 unread_dot.add_css_class("notification-unread-dot")
                 row_box.append(unread_dot)
-            row_box.append(IMAGE_CACHE.make_avatar(actor.get("avatar"), size=42))
+            if not is_system:
+                row_box.append(IMAGE_CACHE.make_avatar(actor.get("avatar"), size=42))
 
             text_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
             text_box.set_hexpand(True)
-            username = actor.get("username") or actor.get("name") or actor.get("display_name") or "Alguém"
+            username = (item.get("title") or "Loops") if is_system else (actor.get("username") or actor.get("name") or actor.get("display_name") or "Alguém")
             actor_label = Gtk.Label(label=f"@{username}" if actor.get("username") else username, xalign=0)
             actor_label.add_css_class("heading")
             text_box.append(actor_label)
@@ -3328,13 +4282,22 @@ class LoopsWindow(Adw.ApplicationWindow):
 
             row = Gtk.ListBoxRow()
             row.set_child(row_box)
-            row.set_activatable(bool(actor.get("id")))
+            row.set_activatable(is_system or bool(actor.get("id")))
             rows.append(row)
 
         return False
 
     def _notification_message(self, category, item):
         kind = str(item.get("type") or "")
+        if category == "system" or kind.startswith("system"):
+            return str(
+                item.get("message")
+                or item.get("body")
+                or item.get("content")
+                or item.get("description")
+                or item.get("title")
+                or "Aviso oficial do Loops."
+            )
         if category == "followers" or kind == "new_follower":
             return "começou a seguir você."
         if category == "likes":
@@ -3354,8 +4317,42 @@ class LoopsWindow(Adw.ApplicationWindow):
         item = items[index]
         actor = item.get("actor") or item.get("account") or item.get("user") or {}
         self._mark_notification_read(category, item)
+        if category == "system":
+            self._show_system_notification(item)
+            return
         if isinstance(actor, dict) and actor.get("id"):
             self._open_profile_view(actor["id"])
+
+    def _show_system_notification(self, item):
+        notification_id = item.get("id")
+        dialog = Gtk.Dialog(title="Notificação do Loops", transient_for=self, modal=True)
+        dialog.set_default_size(480, 300)
+        dialog.add_button("Fechar", Gtk.ResponseType.CLOSE)
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        body.set_margin_start(18); body.set_margin_end(18); body.set_margin_top(16); body.set_margin_bottom(16)
+        title = Gtk.Label(label=item.get("title") or "Aviso oficial", xalign=0, wrap=True, css_classes=["heading"])
+        message = Gtk.Label(label=self._notification_message("system", item), xalign=0, wrap=True, selectable=True)
+        body.append(title); body.append(message)
+        dialog.get_content_area().append(body)
+        dialog.connect("response", lambda d, _r: d.destroy())
+        dialog.present()
+        if not notification_id:
+            return
+        def worker():
+            try:
+                payload = soup_json("GET", f"https://{self.session['instance']}/api/v1/account/notifications/system/{urllib.parse.quote(str(notification_id))}", token=self.session["access_token"])
+                detail = payload.get("data") or payload
+                GLib.idle_add(self._update_system_notification_dialog, dialog, title, message, detail)
+            except Exception as error:
+                print(f"Detalhes da notificação do sistema indisponíveis: {error}")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _update_system_notification_dialog(self, dialog, title, message, detail):
+        if not dialog.get_visible():
+            return GLib.SOURCE_REMOVE
+        title.set_text(detail.get("title") or "Aviso oficial")
+        message.set_text(str(detail.get("message") or detail.get("body") or detail.get("content") or detail.get("description") or message.get_text()))
+        return GLib.SOURCE_REMOVE
 
     def _mark_notification_read(self, category, item):
         notification_id = item.get("id")
@@ -3381,6 +4378,7 @@ class LoopsWindow(Adw.ApplicationWindow):
             return False
         item["read_at"] = "read"
         self._render_notifications(category, self.notification_views[category]["items"], None)
+        self._poll_notifications()
         return False
 
     def _mark_all_notifications_read(self, category):
@@ -3413,11 +4411,204 @@ class LoopsWindow(Adw.ApplicationWindow):
             for item in view["items"]:
                 item["read_at"] = item.get("read_at") or "read"
             self._render_notifications(category, view["items"], None)
+            self._poll_notifications()
         return False
+
+    def _open_messages_page(self):
+        if not self.session:
+            return
+        if getattr(self, "dm_page", None) is None:
+            page = self._make_subpage("Mensagens")
+            content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+            content.set_margin_start(20)
+            content.set_margin_end(20)
+            content.set_margin_bottom(16)
+            self.dm_search = Gtk.SearchEntry(placeholder_text="Buscar pessoas para conversar")
+            self.dm_search.connect("search-changed", self._on_dm_search_changed)
+            content.append(self.dm_search)
+            self.dm_tab_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            self.dm_tab_buttons = []
+            for key, label in (("primary", "Caixa de entrada"), ("requests", "Solicitações"), ("hidden", "Ocultos")):
+                button = Gtk.Button(label=label)
+                button.add_css_class("tag-pill")
+                button.connect("clicked", lambda _b, k=key: self._switch_dm_filter(k))
+                self.dm_tab_bar.append(button)
+                self.dm_tab_buttons.append((button, key))
+            content.append(self.dm_tab_bar)
+            self.dm_status = Gtk.Label(label="Carregando conversas…", xalign=0, wrap=True)
+            content.append(self.dm_status)
+            self.dm_rows = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+            self.dm_rows.add_css_class("boxed-list")
+            self.dm_rows.connect("row-activated", self._open_conversation_row)
+            scroll = Gtk.ScrolledWindow(vexpand=True, hexpand=True)
+            scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            scroll.set_child(self.dm_rows)
+            content.append(scroll)
+            page.append(content)
+            self.content_stack.add_named(page, "messages")
+            self.dm_page = page
+            self.dm_filter = "primary"
+            self.dm_search_timer_id = None
+
+        self._show_page("messages")
+        self._set_active_dock_button("Messages")
+        self._switch_dm_filter(getattr(self, "dm_filter", "primary"))
+
+    def _switch_dm_filter(self, filter_name):
+        self.dm_filter = filter_name
+        for button, key in self.dm_tab_buttons:
+            button.add_css_class("active") if key == filter_name else button.remove_css_class("active")
+        if not self.dm_search.get_text().strip():
+            self._load_dm_conversations(filter_name)
+
+    def _on_dm_search_changed(self, search_entry):
+        if self.dm_search_timer_id:
+            GLib.source_remove(self.dm_search_timer_id)
+            self.dm_search_timer_id = None
+        query = search_entry.get_text().strip()
+        self.dm_latest_search_query = query
+        if not query:
+            self._load_dm_conversations(self.dm_filter)
+            return
+        self.dm_status.set_text("Buscando pessoas…")
+        self.dm_search_timer_id = GLib.timeout_add(350, self._search_dm_contacts, query)
+
+    def _search_dm_contacts(self, query):
+        self.dm_search_timer_id = None
+
+        def worker():
+            try:
+                payload = soup_json(
+                    "POST",
+                    f"https://{self.session['instance']}/api/v1/dm/search",
+                    token=self.session["access_token"],
+                    json_body={"q": query},
+                )
+                accounts, _cursor = payload_items_and_cursor(payload, keys=("data", "accounts", "items"))
+                GLib.idle_add(self._render_dm_contacts, accounts, None)
+            except Exception as error:
+                GLib.idle_add(self._render_dm_contacts, [], str(error))
+
+        threading.Thread(target=worker, daemon=True).start()
+        return GLib.SOURCE_REMOVE
+
+    def _clear_dm_rows(self):
+        child = self.dm_rows.get_first_child()
+        while child:
+            next_child = child.get_next_sibling()
+            self.dm_rows.remove(child)
+            child = next_child
+
+    def _render_dm_contacts(self, accounts, error):
+        if self.dm_search.get_text().strip() == "" or self.dm_search.get_text().strip() != getattr(self, "dm_latest_search_query", ""):
+            return GLib.SOURCE_REMOVE
+        self._clear_dm_rows()
+        if error:
+            self.dm_status.set_text(f"Falha na busca: {error}")
+            return GLib.SOURCE_REMOVE
+        accounts = [a for a in accounts if isinstance(a, dict)]
+        self.dm_status.set_text(f"{len(accounts)} contatos encontrados" if accounts else "Nenhuma pessoa encontrada.")
+        for account in accounts:
+            title = account.get("display_name") or account.get("name") or account.get("username") or "Pessoa"
+            username = account.get("username") or account.get("acct") or ""
+            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            box.set_margin_start(12); box.set_margin_end(12); box.set_margin_top(8); box.set_margin_bottom(8)
+            box.append(IMAGE_CACHE.make_avatar(account.get("avatar"), size=42))
+            text_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True)
+            text_box.append(Gtk.Label(label=title, xalign=0, css_classes=["heading"]))
+            if username:
+                text_box.append(Gtk.Label(label=f"@{username}", xalign=0, css_classes=["dim-label"]))
+            box.append(text_box)
+            start = Gtk.Button(label="Mensagem")
+            start.connect("clicked", lambda _b, uid=account.get("id"): self._open_direct_message(uid))
+            box.append(start)
+            row = Gtk.ListBoxRow(); row.set_child(box); self.dm_rows.append(row)
+        return GLib.SOURCE_REMOVE
+
+    def _load_dm_conversations(self, filter_name):
+        if not getattr(self, "dm_rows", None):
+            return
+        self.dm_status.set_text("Carregando conversas…")
+
+        def worker():
+            try:
+                query = urllib.parse.urlencode({"filter": filter_name})
+                payload = soup_json(
+                    "GET",
+                    f"https://{self.session['instance']}/api/v1/dm/conversations?{query}",
+                    token=self.session["access_token"],
+                )
+                items, _cursor = payload_items_and_cursor(payload, keys=("data", "conversations", "items"))
+                GLib.idle_add(self._render_dm_conversations, filter_name, items, None)
+            except Exception as error:
+                GLib.idle_add(self._render_dm_conversations, filter_name, [], str(error))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _render_dm_conversations(self, filter_name, conversations, error):
+        if filter_name != self.dm_filter or self.dm_search.get_text().strip():
+            return GLib.SOURCE_REMOVE
+        self._clear_dm_rows()
+        if error:
+            self.dm_status.set_text(f"Não foi possível carregar: {error}")
+            return GLib.SOURCE_REMOVE
+        conversations = [c for c in conversations if isinstance(c, dict)]
+        self.dm_status.set_text(f"{len(conversations)} conversas" if conversations else "Nenhuma conversa nesta seção.")
+        for conv in conversations:
+            participants = conv.get("participants") or []
+            participant = conv.get("participant") or conv.get("account") or {}
+            if not participant and participants:
+                my_id = str((self.session.get("account") or {}).get("id") or "")
+                participant = next((p for p in participants if str(p.get("id")) != my_id), participants[0])
+            if not isinstance(participant, dict):
+                participant = {}
+            last_message = conv.get("last_message") or conv.get("lastMessage") or {}
+            title = participant.get("display_name") or participant.get("name") or participant.get("username") or conv.get("name") or "Conversa"
+            detail = last_message.get("body") if isinstance(last_message, dict) else str(last_message or "")
+            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            box.set_margin_start(12); box.set_margin_end(12); box.set_margin_top(8); box.set_margin_bottom(8)
+            box.append(IMAGE_CACHE.make_avatar(participant.get("avatar"), size=42))
+            text_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True)
+            text_box.append(Gtk.Label(label=title, xalign=0, css_classes=["heading"]))
+            if detail:
+                text_box.append(Gtk.Label(label=str(detail), xalign=0, wrap=True, css_classes=["dim-label"]))
+            box.append(text_box)
+            row = Gtk.ListBoxRow(); row.set_child(box); row.set_activatable(True)
+            self.conversation_by_row[id(row)] = conv
+            self.dm_rows.append(row)
+            if filter_name == "requests":
+                for label, endpoint in (("Aceitar", "accept"), ("Recusar", "decline")):
+                    action = Gtk.Button(label=label)
+                    action.connect("clicked", lambda _b, c=conv, e=endpoint: self._dm_conversation_action(c, e))
+                    box.append(action)
+            elif filter_name == "hidden":
+                action = Gtk.Button(label="Mostrar")
+                action.connect("clicked", lambda _b, c=conv: self._dm_conversation_action(c, "unhide"))
+                box.append(action)
+            else:
+                action = Gtk.Button(label="Ocultar")
+                action.connect("clicked", lambda _b, c=conv: self._dm_conversation_action(c, "hide"))
+                box.append(action)
+        return GLib.SOURCE_REMOVE
+
+    def _dm_conversation_action(self, conversation, action):
+        conversation_id = conversation.get("id")
+        if not conversation_id:
+            return
+        def worker():
+            try:
+                soup_json("POST", f"https://{self.session['instance']}/api/v1/dm/conversations/{urllib.parse.quote(str(conversation_id))}/{action}", token=self.session["access_token"])
+                GLib.idle_add(self._load_dm_conversations, self.dm_filter)
+            except Exception as error:
+                GLib.idle_add(self.dm_status.set_text, f"Falha ao atualizar conversa: {error}")
+        threading.Thread(target=worker, daemon=True).start()
 
     def _open_data_page(self, name, title, path):
         if name == "notifications":
             self._open_notifications_page()
+            return
+        if name == "messages":
+            self._open_messages_page()
             return
         if name not in self.data_pages:
             page = self._make_subpage(title)
@@ -3692,10 +4883,587 @@ class LoopsWindow(Adw.ApplicationWindow):
         threading.Thread(target=send, daemon=True).start()
 
     # --------------------------------------------------------------------------
+    # Starter Kits, Studio, privacy, and profile editing
+    # --------------------------------------------------------------------------
+
+    def _open_starter_kits(self):
+        if getattr(self, "starter_kits_page", None) is None:
+            page = self._make_subpage("Starter Kits")
+            body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+            body.set_margin_start(20); body.set_margin_end(20); body.set_margin_bottom(16)
+            intro = Gtk.Label(label="Pacotes de perfis e temas recomendados pela comunidade.", xalign=0, wrap=True)
+            intro.add_css_class("dim-label")
+            body.append(intro)
+            self.kits_status = Gtk.Label(label="Carregando kits…", xalign=0, wrap=True)
+            body.append(self.kits_status)
+            self.kits_rows = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+            self.kits_rows.add_css_class("boxed-list")
+            scroll = Gtk.ScrolledWindow(vexpand=True, hexpand=True)
+            scroll.set_child(self.kits_rows); body.append(scroll); page.append(body)
+            self.kits_more = Gtk.Button(label="Carregar mais kits")
+            self.kits_more.set_halign(Gtk.Align.CENTER)
+            self.kits_more.set_visible(False)
+            self.kits_more.connect("clicked", lambda *_: self._load_starter_kits(getattr(self, "kits_cursor", None)))
+            body.append(self.kits_more)
+            self.content_stack.add_named(page, "starter_kits")
+            self.starter_kits_page = page
+        self._show_page("starter_kits")
+        self._set_active_dock_button("Explore")
+        self._load_starter_kits()
+
+    def _load_starter_kits(self, cursor=None):
+        self.kits_requested_cursor = cursor
+        self.kits_status.set_text("Carregando Starter Kits…")
+        def worker():
+            try:
+                query = urllib.parse.urlencode({"cursor": cursor}) if cursor else ""
+                suffix = f"?{query}" if query else ""
+                payload = soup_json("GET", f"https://{self.session['instance']}/api/v1/starter-kits/browse{suffix}", token=self.session["access_token"])
+                kits, cursor = payload_items_and_cursor(payload, keys=("data", "kits", "items"))
+                GLib.idle_add(self._render_starter_kits, kits, cursor, None)
+            except Exception as error:
+                GLib.idle_add(self._render_starter_kits, [], None, str(error))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _render_starter_kits(self, kits, cursor, error):
+        if not getattr(self, "kits_requested_cursor", None):
+            child = self.kits_rows.get_first_child()
+            while child:
+                nxt = child.get_next_sibling(); self.kits_rows.remove(child); child = nxt
+        if error:
+            self.kits_status.set_text(f"Não foi possível carregar: {error}"); return GLib.SOURCE_REMOVE
+        kits = [kit for kit in kits if isinstance(kit, dict)]
+        prior_count = sum(1 for _ in self._iter_listbox_rows(self.kits_rows))
+        self.kits_status.set_text(f"{prior_count + len(kits)} kits disponíveis" if kits else "Nenhum Starter Kit encontrado.")
+        for kit in kits:
+            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            box.set_margin_start(12); box.set_margin_end(12); box.set_margin_top(10); box.set_margin_bottom(10)
+            icon = kit.get("icon_url") or kit.get("creator", {}).get("avatar")
+            box.append(IMAGE_CACHE.make_avatar(icon, size=48))
+            info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3, hexpand=True)
+            info.append(Gtk.Label(label=kit.get("title") or "Starter Kit", xalign=0, css_classes=["heading"]))
+            if kit.get("description"):
+                info.append(Gtk.Label(label=str(kit["description"]), xalign=0, wrap=True, css_classes=["dim-label"]))
+            creator = kit.get("creator") or {}
+            info.append(Gtk.Label(label=f"{kit.get('approved_accounts', 0)} perfis · {kit.get('uses', 0)} usos · @{creator.get('username', '')}", xalign=0, css_classes=["dim-label"]))
+            box.append(info)
+            show = Gtk.Button(label="Ver kit")
+            show.connect("clicked", lambda _b, item=kit: self._show_starter_kit(item))
+            box.append(show)
+            row = Gtk.ListBoxRow(); row.set_child(box); self.kits_rows.append(row)
+        self.kits_cursor = cursor
+        self.kits_more.set_visible(bool(cursor))
+        self.kits_more.set_sensitive(True)
+        return GLib.SOURCE_REMOVE
+
+    @staticmethod
+    def _iter_listbox_rows(rows):
+        row = rows.get_first_child()
+        while row:
+            yield row
+            row = row.get_next_sibling()
+
+    def _show_starter_kit(self, kit):
+        kit_id = kit.get("id")
+        dialog = Gtk.Dialog(title=kit.get("title") or "Starter Kit", transient_for=self, modal=True)
+        dialog.set_default_size(520, 520); dialog.add_button("Fechar", Gtk.ResponseType.CLOSE)
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        body.set_margin_start(18); body.set_margin_end(18); body.set_margin_top(16); body.set_margin_bottom(16)
+        status = Gtk.Label(label="Carregando detalhes…", xalign=0, wrap=True); body.append(status)
+        accounts = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        scroll = Gtk.ScrolledWindow(vexpand=True); scroll.set_child(accounts); body.append(scroll)
+        dialog.get_content_area().append(body)
+        dialog.connect("response", lambda d, _r: d.destroy())
+        dialog.present()
+        def worker():
+            try:
+                detail_payload = soup_json("GET", f"https://{self.session['instance']}/api/v1/starter-kits/details/{urllib.parse.quote(str(kit_id))}", token=self.session["access_token"])
+                account_payload = soup_json("GET", f"https://{self.session['instance']}/api/v1/starter-kits/details/{urllib.parse.quote(str(kit_id))}/accounts", token=self.session["access_token"])
+                detail = detail_payload.get("data") or detail_payload
+                people, _ = payload_items_and_cursor(account_payload, keys=("data", "accounts", "items"))
+                GLib.idle_add(self._render_starter_kit_detail, status, accounts, detail, people, None)
+            except Exception as error:
+                GLib.idle_add(self._render_starter_kit_detail, status, accounts, kit, [], str(error))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _render_starter_kit_detail(self, status, rows, kit, people, error):
+        if error:
+            status.set_text(f"Não foi possível carregar detalhes: {error}"); return GLib.SOURCE_REMOVE
+        status.set_text(f"{kit.get('title') or 'Starter Kit'}\n{kit.get('description') or ''}\n{kit.get('approved_accounts', 0)} perfis aprovados · {kit.get('uses', 0)} usos")
+        for person in people:
+            if not isinstance(person, dict): continue
+            account = person.get("account") or person
+            line = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            line.set_margin_start(8); line.set_margin_end(8); line.set_margin_top(6); line.set_margin_bottom(6)
+            line.append(IMAGE_CACHE.make_avatar(account.get("avatar"), size=38))
+            name = account.get("display_name") or account.get("username") or "Usuário"
+            button = Gtk.Button(label=f"{name}  @{account.get('username', '')}")
+            button.set_hexpand(True); button.set_halign(Gtk.Align.START)
+            button.connect("clicked", lambda _b, uid=account.get("id"): self._open_profile_view(uid) if uid else None)
+            line.append(button); rows.append(line)
+            if account.get("id"):
+                follow=Gtk.Button(label="Seguindo" if account.get("is_following") else "Seguir")
+                follow.connect("clicked",lambda _b,a=account,b=follow:self._toggle_follow_account(a,b))
+                line.append(follow)
+        return GLib.SOURCE_REMOVE
+
+    def _open_studio_page(self):
+        if getattr(self, "studio_page", None) is None:
+            page = self._make_subpage("Loops Studio")
+            body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+            body.set_margin_start(20); body.set_margin_end(20); body.set_margin_bottom(16)
+            controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            self.studio_metric = Gtk.DropDown.new_from_strings(["Visualizações", "Curtidas", "Comentários", "Compartilhamentos", "Seguidores", "Cliques em links"])
+            self.studio_metric.set_selected(0)
+            self.studio_metric.connect("notify::selected", lambda *_: self._load_studio_analytics())
+            self.studio_range = Gtk.DropDown.new_from_strings(["7 dias", "30 dias", "60 dias"])
+            self.studio_range.set_selected(1)
+            self.studio_range.connect("notify::selected", lambda *_: self._load_studio_analytics())
+            controls.append(self.studio_metric); controls.append(self.studio_range); body.append(controls)
+            playlist_button = Gtk.Button(label="Gerenciar playlists")
+            playlist_button.set_halign(Gtk.Align.START); playlist_button.connect("clicked", lambda *_: self._open_studio_playlists())
+            body.append(playlist_button)
+            self.studio_summary = Gtk.Label(label="Carregando métricas…", xalign=0, wrap=True)
+            self.studio_summary.add_css_class("title-3"); body.append(self.studio_summary)
+            self.studio_chart = Gtk.DrawingArea(content_width=600, content_height=250, hexpand=True)
+            self.studio_chart.add_css_class("studio-wave-chart")
+            self.studio_chart.set_draw_func(self._draw_studio_wave_chart)
+            body.append(self.studio_chart)
+            self.studio_status = Gtk.Label(label="", xalign=0, wrap=True); self.studio_status.add_css_class("dim-label"); body.append(self.studio_status)
+            scroll = Gtk.ScrolledWindow(vexpand=True); scroll.set_child(body); page.append(scroll)
+            self.content_stack.add_named(page, "studio"); self.studio_page = page
+        self._show_page("studio"); self._load_studio_analytics()
+
+    def _draw_studio_wave_chart(self, _area, cr, width, height, _data=None):
+        left, right, top, bottom = 38.0, max(40.0, width - 18.0), 18.0, max(45.0, height - 30.0)
+        plot_height = bottom - top
+        cr.set_line_width(1.0)
+        cr.set_source_rgba(0.65, 0.68, 0.73, 0.16)
+        for fraction in (0.0, 0.33, 0.66, 1.0):
+            y = top + plot_height * fraction
+            cr.move_to(left, y); cr.line_to(right, y); cr.stroke()
+
+        values = list(getattr(self, "studio_chart_values", []))
+        if not values:
+            cr.set_source_rgba(0.65, 0.68, 0.73, 0.8)
+            cr.select_font_face("Sans", 0, 0); cr.set_font_size(13)
+            cr.move_to(left, height / 2); cr.show_text("Sem dados para este período")
+            return
+
+        max_value = max(values) or 1.0
+        points = []
+        for index, value in enumerate(values):
+            x = left + (right - left) * (index / max(1, len(values) - 1))
+            y = bottom - (plot_height * 0.86) * (value / max_value)
+            points.append((x, y))
+
+        # Soft color wash under the smooth analytics line.
+        cr.new_path(); cr.move_to(points[0][0], bottom); cr.line_to(*points[0])
+        for index in range(1, len(points)):
+            x1, y1 = points[index - 1]; x2, y2 = points[index]
+            curve = (x2 - x1) * 0.42
+            cr.curve_to(x1 + curve, y1, x2 - curve, y2, x2, y2)
+        cr.line_to(points[-1][0], bottom); cr.close_path()
+        cr.set_source_rgba(0.94, 0.17, 0.34, 0.14); cr.fill()
+
+        # Smooth trend line with a highlighted latest value.
+        cr.new_path(); cr.move_to(*points[0])
+        for index in range(1, len(points)):
+            x1, y1 = points[index - 1]; x2, y2 = points[index]
+            curve = (x2 - x1) * 0.42
+            cr.curve_to(x1 + curve, y1, x2 - curve, y2, x2, y2)
+        cr.set_source_rgba(0.94, 0.17, 0.34, 1.0); cr.set_line_width(2.8); cr.stroke()
+
+        latest_x, latest_y = points[-1]
+        cr.arc(latest_x, latest_y, 4.2, 0, 6.283185307179586)
+        cr.set_source_rgba(1.0, 1.0, 1.0, 1.0); cr.fill_preserve()
+        cr.set_source_rgba(0.94, 0.17, 0.34, 1.0); cr.set_line_width(2.0); cr.stroke()
+
+        labels = getattr(self, "studio_chart_labels", [])
+        if labels:
+            cr.set_source_rgba(0.68, 0.70, 0.74, 0.9); cr.set_font_size(10)
+            cr.move_to(left, height - 8); cr.show_text(str(labels[0])[-5:])
+            cr.move_to(max(left, right - 42), height - 8); cr.show_text(str(labels[-1])[-5:])
+
+    def _load_studio_analytics(self):
+        if not getattr(self, "studio_page", None): return
+        metrics = ["views", "likes", "comments", "shares", "followers", "links"]
+        metric = metrics[self.studio_metric.get_selected()]
+        ranges = [7, 30, 60]
+        days = ranges[self.studio_range.get_selected()]
+        self.studio_summary.set_text("Carregando métricas…")
+        def worker():
+            try:
+                if metric == "links":
+                    payload = soup_json("GET", f"https://{self.session['instance']}/api/v1/studio/analytics/links", token=self.session["access_token"])
+                else:
+                    query = urllib.parse.urlencode({"range": days})
+                    payload = soup_json("GET", f"https://{self.session['instance']}/api/v1/studio/analytics/{metric}?{query}", token=self.session["access_token"])
+                summary = soup_json("GET", f"https://{self.session['instance']}/api/v1/studio/analytics/summary", token=self.session["access_token"])
+                points, _ = payload_items_and_cursor(payload, keys=("data", "items", "analytics"))
+                GLib.idle_add(self._render_studio_analytics, metric, points, payload, summary, None)
+            except Exception as error:
+                GLib.idle_add(self._render_studio_analytics, metric, [], {}, {}, str(error))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _render_studio_analytics(self, metric, points, payload, summary, error):
+        if error:
+            self.studio_chart_values = []
+            self.studio_chart_labels = []
+            self.studio_chart.queue_draw()
+            self.studio_summary.set_text("Métricas indisponíveis"); self.studio_status.set_text(error); return GLib.SOURCE_REMOVE
+        summary_data = summary.get("data") or summary if isinstance(summary, dict) else {}
+        total = payload.get("total") if isinstance(payload, dict) else None
+        if total is None: total = summary_data.get(metric) or summary_data.get(f"total_{metric}") or 0
+        self.studio_summary.set_text(f"Total: {total}")
+        values = []
+        for point in points if isinstance(points, list) else []:
+            try: values.append((str(point.get("date") or point.get("label") or ""), float(point.get(metric) or point.get("value") or point.get("count") or 0)))
+            except (TypeError, ValueError): pass
+        chart_values = values[-60:]
+        self.studio_chart_values = [value for _date, value in chart_values]
+        self.studio_chart_labels = [date for date, _value in chart_values]
+        self.studio_chart.queue_draw()
+        self.studio_status.set_text(f"Série diária · janela de { [7, 30, 60][self.studio_range.get_selected()] } dias")
+        return GLib.SOURCE_REMOVE
+
+    def _open_studio_playlists(self):
+        dialog = Gtk.Dialog(title="Playlists do Studio", transient_for=self, modal=True)
+        dialog.set_default_size(560, 560); dialog.add_button("Fechar", Gtk.ResponseType.CLOSE)
+        area = dialog.get_content_area()
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        create = Gtk.Button(label="Nova playlist"); create.connect("clicked", lambda *_: self._create_studio_playlist(dialog))
+        header.append(create); area.append(header)
+        status = Gtk.Label(label="Carregando playlists…", xalign=0, wrap=True); area.append(status)
+        rows = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE); scroll = Gtk.ScrolledWindow(vexpand=True); scroll.set_child(rows); area.append(scroll)
+        self.studio_playlist_rows=rows;self.studio_playlist_status=status
+        dialog.connect("response", lambda d, _r: d.destroy()); dialog.present()
+        self._load_studio_playlists(rows, status)
+
+    def _load_studio_playlists(self, rows, status):
+        def worker():
+            try:
+                payload = soup_json("GET", f"https://{self.session['instance']}/api/v1/studio/playlists?limit=50", token=self.session["access_token"])
+                items, _ = payload_items_and_cursor(payload, keys=("data", "playlists", "items"))
+                GLib.idle_add(self._render_studio_playlists, rows, status, items, None)
+            except Exception as error:
+                GLib.idle_add(self._render_studio_playlists, rows, status, [], str(error))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _render_studio_playlists(self, rows, status, items, error):
+        child=rows.get_first_child()
+        while child:
+            nxt=child.get_next_sibling(); rows.remove(child); child=nxt
+        if error: status.set_text(f"Falha ao carregar playlists: {error}"); return GLib.SOURCE_REMOVE
+        items=[i for i in items if isinstance(i,dict)]
+        status.set_text(f"{len(items)} playlists")
+        for item in items:
+            row=Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,spacing=8)
+            label=Gtk.Label(label=f"{item.get('name') or 'Playlist'} · {item.get('videos_count', 0)} vídeos",xalign=0,hexpand=True)
+            row.append(label)
+            view=Gtk.Button(label="Ver vídeos")
+            view.connect("clicked",lambda _b,p=item:self._show_studio_playlist_videos(p))
+            row.append(view)
+            remove=Gtk.Button(label="Excluir")
+            remove.connect("clicked",lambda _b,pid=item.get("id"),r=rows,s=status:self._delete_studio_playlist(pid,r,s))
+            row.append(remove); rows.append(row)
+        return GLib.SOURCE_REMOVE
+
+    def _show_studio_playlist_videos(self,playlist):
+        playlist_id=playlist.get("id")
+        dialog=Gtk.Dialog(title=playlist.get("name") or "Playlist",transient_for=self,modal=True)
+        dialog.set_default_size(520,480);dialog.add_button("Fechar",Gtk.ResponseType.CLOSE)
+        area=dialog.get_content_area();status=Gtk.Label(label="Carregando vídeos…",xalign=0);area.append(status)
+        rows=Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE);scroll=Gtk.ScrolledWindow(vexpand=True);scroll.set_child(rows);area.append(scroll)
+        dialog.connect("response",lambda d,_r:d.destroy());dialog.present()
+        def worker():
+            try:
+                payload=soup_json("GET",f"https://{self.session['instance']}/api/v1/playlists/{urllib.parse.quote(str(playlist_id))}/videos",token=self.session["access_token"])
+                videos,_=payload_items_and_cursor(payload,keys=("data","videos","items"))
+                GLib.idle_add(self._render_studio_playlist_videos,status,rows,videos,None)
+            except Exception as error:GLib.idle_add(self._render_studio_playlist_videos,status,rows,[],str(error))
+        threading.Thread(target=worker,daemon=True).start()
+
+    def _render_studio_playlist_videos(self,status,rows,videos,error):
+        if error:status.set_text(f"Não foi possível carregar: {error}");return GLib.SOURCE_REMOVE
+        status.set_text(f"{len(videos)} vídeos")
+        for video in videos:
+            if not isinstance(video,dict):continue
+            row=Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,spacing=8)
+            media=video.get("media") or {}
+            row.append(IMAGE_CACHE.make_thumbnail(media.get("thumbnail") or video.get("thumbnail"),width=56,height=56))
+            play=Gtk.Button(label=(video.get("caption") or "Vídeo")[:100],hexpand=True,halign=Gtk.Align.START)
+            play.connect("clicked",lambda _b,v=video:self._open_list_video(v));row.append(play);rows.append(row)
+        return GLib.SOURCE_REMOVE
+
+    def _create_studio_playlist(self, parent):
+        dialog=Gtk.Dialog(title="Criar playlist",transient_for=parent,modal=True)
+        dialog.add_button("Cancelar",Gtk.ResponseType.CANCEL); dialog.add_button("Criar",Gtk.ResponseType.ACCEPT)
+        name=Gtk.Entry(placeholder_text="Nome da playlist")
+        description=Gtk.Entry(placeholder_text="Descrição (opcional)")
+        box=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=8); box.set_margin_start(16);box.set_margin_end(16);box.set_margin_top(16);box.set_margin_bottom(16)
+        box.append(name);box.append(description);dialog.get_content_area().append(box)
+        def respond(d,response):
+            if response!=Gtk.ResponseType.ACCEPT or not name.get_text().strip(): d.destroy();return
+            playlist_name=name.get_text().strip()
+            playlist_description=description.get_text().strip()
+            def worker():
+                try:
+                    soup_json("POST",f"https://{self.session['instance']}/api/v1/studio/playlists",token=self.session["access_token"],json_body={"name":playlist_name,"description":playlist_description})
+                    GLib.idle_add(self._studio_playlist_created,d,parent)
+                except Exception as error: GLib.idle_add(self.studio_status.set_text,f"Falha ao criar playlist: {error}")
+            threading.Thread(target=worker,daemon=True).start()
+        dialog.connect("response",respond);dialog.present()
+
+    def _studio_playlist_created(self,dialog,parent):
+        dialog.destroy()
+        if getattr(self,"studio_playlist_rows",None):
+            self._load_studio_playlists(self.studio_playlist_rows,self.studio_playlist_status)
+        return GLib.SOURCE_REMOVE
+
+    def _delete_studio_playlist(self, playlist_id, rows, status):
+        if not playlist_id:return
+        def worker():
+            try:
+                soup_json("DELETE",f"https://{self.session['instance']}/api/v1/studio/playlists/{urllib.parse.quote(str(playlist_id))}",token=self.session["access_token"])
+                GLib.idle_add(self._load_studio_playlists,rows,status)
+            except Exception as error:GLib.idle_add(status.set_text,f"Falha ao excluir playlist: {error}")
+        threading.Thread(target=worker,daemon=True).start()
+
+    def _open_privacy_settings(self):
+        dialog=Gtk.Dialog(title="Privacidade e ajustes",transient_for=self,modal=True)
+        dialog.set_default_size(520,560);dialog.add_button("Fechar",Gtk.ResponseType.CLOSE)
+        body=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=10);body.set_margin_start(18);body.set_margin_end(18);body.set_margin_top(16);body.set_margin_bottom(16)
+        status=Gtk.Label(label="Carregando preferências…",xalign=0,wrap=True);body.append(status)
+        body.append(Gtk.Label(label="Conta sugerida para outras pessoas",xalign=0,css_classes=["heading"]))
+        discover=Gtk.Switch();discover.set_halign(Gtk.Align.START);discover.set_sensitive(False);body.append(discover)
+        dm_status=Gtk.Label(label="Mensagens diretas: carregando…",xalign=0,wrap=True);body.append(dm_status)
+        dm_choice=Gtk.DropDown.new_from_strings(["Servidor não informou opções disponíveis"])
+        dm_choice.set_sensitive(False);body.append(dm_choice)
+        extra_privacy=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=8);body.append(extra_privacy)
+        body.append(Gtk.Label(label="Contas bloqueadas",xalign=0,css_classes=["heading"]))
+        blocked=Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE);scroll=Gtk.ScrolledWindow(vexpand=True);scroll.set_child(blocked);body.append(scroll)
+        dialog.get_content_area().append(body);dialog.connect("response",lambda d,_r:d.destroy());dialog.present()
+        def worker():
+            privacy={};dm={};accounts=[];errors=[]
+            for label,path in (("privacy","/api/v1/account/settings/privacy"),("dm","/api/v1/account/settings/dm/status"),("blocked","/api/v1/account/settings/blocked-accounts")):
+                try:
+                    data=soup_json("GET",f"https://{self.session['instance']}{path}",token=self.session["access_token"])
+                    if label=="privacy":privacy=data.get("data") or data
+                    elif label=="dm":dm=data.get("data") or data
+                    else:accounts,_=payload_items_and_cursor(data,keys=("data","accounts","items"))
+                except Exception as error:errors.append(f"{label}: {error}")
+            GLib.idle_add(self._render_privacy_settings,status,discover,dm_status,dm_choice,extra_privacy,blocked,privacy,dm,accounts,"\n".join(errors))
+        threading.Thread(target=worker,daemon=True).start()
+
+    def _render_privacy_settings(self,status,discover,dm_status,dm_choice,extra_privacy,blocked,privacy,dm,accounts,error):
+        status.set_text("Preferências carregadas." if not error else error)
+        discover.set_sensitive(True);discover.set_active(bool(privacy.get("discoverable",True)))
+        discover.connect("state-set",lambda _s,value:self._save_privacy_value("discoverable",value))
+        privacy_labels={"private_account":"Conta privada","private":"Conta privada","allow_comments":"Permitir comentários","comments_enabled":"Permitir comentários","allow_messages":"Permitir mensagens","discoverable":"Conta sugerida para outras pessoas"}
+        for key,label in privacy_labels.items():
+            if key=="discoverable" or not isinstance(privacy.get(key),bool):continue
+            row=Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,spacing=10)
+            row.append(Gtk.Label(label=label,xalign=0,hexpand=True))
+            toggle=Gtk.Switch(active=privacy[key]);toggle.set_halign(Gtk.Align.END)
+            toggle.connect("state-set",lambda _s,value,k=key:self._save_privacy_value(k,value))
+            row.append(toggle);extra_privacy.append(row)
+        dm_state=dm.get("state") or dm.get("status") or dm.get("enabled")
+        dm_status.set_text(f"Mensagens diretas: {dm_state if dm_state is not None else 'configuração não informada pelo servidor'}")
+        raw_options=dm.get("options") or dm.get("allowed_states") or []
+        if isinstance(raw_options,dict):raw_options=list(raw_options.keys())
+        options=[]
+        for option in raw_options:
+            if isinstance(option,dict):options.append((str(option.get("label") or option.get("name") or option.get("value")),str(option.get("value") or option.get("state") or option.get("name"))))
+            elif isinstance(option,str):options.append((option,option))
+        if options:
+            dm_choice.set_model(Gtk.StringList.new([label for label,_value in options]));dm_choice.set_sensitive(True)
+            selected=next((i for i,(_label,value) in enumerate(options) if value==dm_state),0);dm_choice.set_selected(selected)
+            dm_choice.connect("notify::selected",lambda choice,*_:self._save_dm_privacy_state(options,choice.get_selected()))
+        for item in accounts:
+            if not isinstance(item,dict):continue
+            acc=item.get("account") or item
+            line=Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,spacing=8)
+            line.append(IMAGE_CACHE.make_avatar(acc.get("avatar"),size=36))
+            line.append(Gtk.Label(label=acc.get("display_name") or acc.get("username") or "Conta",xalign=0,hexpand=True))
+            unblock=Gtk.Button(label="Desbloquear")
+            unblock.connect("clicked",lambda _b,uid=acc.get("id"),r=blocked,s=status:self._unblock_account(uid,r,s))
+            line.append(unblock);blocked.append(line)
+        if not accounts:blocked.append(Gtk.Label(label="Nenhuma conta bloqueada.",margin_top=8))
+        return GLib.SOURCE_REMOVE
+
+    def _save_dm_privacy_state(self,options,index):
+        if index<0 or index>=len(options):return
+        state=options[index][1]
+        def worker():
+            try:soup_json("POST",f"https://{self.session['instance']}/api/v1/account/settings/dm/update",token=self.session["access_token"],json_body={"state":state})
+            except Exception as error:print(f"Falha ao salvar privacidade das mensagens: {error}")
+        threading.Thread(target=worker,daemon=True).start()
+
+    def _save_privacy_value(self,key,value):
+        def worker():
+            try:soup_json("POST",f"https://{self.session['instance']}/api/v1/account/settings/privacy",token=self.session["access_token"],json_body={key:bool(value)})
+            except Exception as error:print(f"Falha ao salvar privacidade: {error}")
+        threading.Thread(target=worker,daemon=True).start()
+
+    def _unblock_account(self,account_id,rows,status):
+        if not account_id:return
+        def worker():
+            try:
+                soup_json("POST",f"https://{self.session['instance']}/api/v1/account/unblock/{urllib.parse.quote(str(account_id))}",token=self.session["access_token"])
+                GLib.idle_add(self._reload_blocked_accounts,rows,status)
+            except Exception as error:GLib.idle_add(status.set_text,f"Falha ao desbloquear: {error}")
+        threading.Thread(target=worker,daemon=True).start()
+
+    def _reload_blocked_accounts(self,rows,status):
+        child=rows.get_first_child()
+        while child:
+            nxt=child.get_next_sibling();rows.remove(child);child=nxt
+        def worker():
+            try:
+                data=soup_json("GET",f"https://{self.session['instance']}/api/v1/account/settings/blocked-accounts",token=self.session["access_token"])
+                people,_=payload_items_and_cursor(data,keys=("data","accounts","items"));GLib.idle_add(self._render_blocked_rows,rows,people)
+            except Exception as error:GLib.idle_add(status.set_text,str(error))
+        threading.Thread(target=worker,daemon=True).start()
+
+    def _render_blocked_rows(self,rows,people):
+        for item in people:
+            if not isinstance(item,dict):continue
+            acc=item.get("account") or item;line=Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,spacing=8)
+            line.append(IMAGE_CACHE.make_avatar(acc.get("avatar"),size=36));line.append(Gtk.Label(label=acc.get("username") or "Conta",xalign=0,hexpand=True))
+            btn=Gtk.Button(label="Desbloquear");btn.connect("clicked",lambda _b,uid=acc.get("id"):self._unblock_account(uid,rows,self.account_info_label));line.append(btn);rows.append(line)
+        return GLib.SOURCE_REMOVE
+
+    def _open_profile_editor(self):
+        account=(self.session or {}).get("account") or {}
+        dialog=Gtk.Dialog(title="Editar perfil",transient_for=self,modal=True)
+        dialog.set_default_size(480,500);dialog.add_button("Cancelar",Gtk.ResponseType.CANCEL);dialog.add_button("Salvar",Gtk.ResponseType.ACCEPT)
+        body=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=8);body.set_margin_start(18);body.set_margin_end(18);body.set_margin_top(16);body.set_margin_bottom(16)
+        name=Gtk.Entry(text=account.get("display_name") or account.get("name") or "",placeholder_text="Nome de exibição",max_length=30)
+        username=Gtk.Entry(text=account.get("username") or "",placeholder_text="Nome de usuário",editable=False)
+        bio=Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR);bio.set_size_request(-1,110)
+        buffer=bio.get_buffer();buffer.set_text(account.get("bio") or account.get("note") or "")
+        bio_scroll=Gtk.ScrolledWindow(min_content_height=110);bio_scroll.set_child(bio)
+        link=Gtk.Entry(placeholder_text="Adicionar link HTTPS ao perfil")
+        links_box=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=4)
+        status=Gtk.Label(label="O nome de usuário é somente leitura: o servidor não oferece endpoint de alteração no app oficial.",xalign=0,wrap=True);status.add_css_class("dim-label")
+        avatar_btn=Gtk.Button(label="Alterar foto de perfil…");avatar_btn.connect("clicked",lambda *_:self._choose_profile_image("avatar"))
+        header_btn=Gtk.Button(label="Alterar capa…");header_btn.connect("clicked",lambda *_:self._choose_profile_image("header"))
+        for widget in (Gtk.Label(label="Nome",xalign=0),name,Gtk.Label(label="Nome de usuário",xalign=0),username,Gtk.Label(label="Bio",xalign=0),bio_scroll,Gtk.Label(label="Links",xalign=0),links_box,link,avatar_btn,header_btn,status):body.append(widget)
+        dialog.get_content_area().append(body)
+        dialog.connect("map",lambda *_:self._fetch_profile_links(links_box))
+        def respond(d,response):
+            if response!=Gtk.ResponseType.ACCEPT:d.destroy();return
+            start,end=buffer.get_bounds();bio_text=buffer.get_text(start,end,True).strip();link_text=link.get_text().strip();name_text=name.get_text().strip()
+            if link_text and not link_text.startswith("https://"):
+                status.set_text("O link precisa começar com https://");return
+            status.set_text("Salvando perfil…")
+            def worker():
+                try:
+                    result=soup_json("POST",f"https://{self.session['instance']}/api/v1/account/settings/bio",token=self.session["access_token"],json_body={"name":name_text,"bio":bio_text})
+                    if link_text:soup_json("POST",f"https://{self.session['instance']}/api/v1/account/settings/links/add",token=self.session["access_token"],json_body={"url":link_text})
+                    GLib.idle_add(self._profile_edit_done,d,result,None)
+                except Exception as error:GLib.idle_add(status.set_text,f"Não foi possível salvar: {error}")
+            threading.Thread(target=worker,daemon=True).start()
+        dialog.connect("response",respond);dialog.present()
+
+    def _fetch_profile_links(self,container):
+        def worker():
+            try:
+                payload=soup_json("GET",f"https://{self.session['instance']}/api/v1/account/settings/links",token=self.session["access_token"])
+                links=payload.get("data") or payload.get("links") or []
+                GLib.idle_add(self._render_profile_links,container,links,None)
+            except Exception as error:GLib.idle_add(self._render_profile_links,container,[],str(error))
+        threading.Thread(target=worker,daemon=True).start()
+
+    def _render_profile_links(self,container,links,error):
+        child=container.get_first_child()
+        while child:
+            nxt=child.get_next_sibling();container.remove(child);child=nxt
+        if error:
+            container.append(Gtk.Label(label=f"Links existentes indisponíveis: {error}",xalign=0,css_classes=["dim-label"]))
+            return GLib.SOURCE_REMOVE
+        if isinstance(links,dict):links=links.get("links") or []
+        for item in links if isinstance(links,list) else []:
+            if not isinstance(item,dict):continue
+            link_id=item.get("id");url=item.get("url") or item.get("link") or ""
+            row=Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,spacing=8)
+            row.append(Gtk.Label(label=url,xalign=0,hexpand=True,ellipsize=Pango.EllipsizeMode.END))
+            remove=Gtk.Button(label="Remover")
+            remove.connect("clicked",lambda _b,lid=link_id,c=container:self._delete_profile_link(lid,c))
+            row.append(remove);container.append(row)
+        return GLib.SOURCE_REMOVE
+
+    def _delete_profile_link(self,link_id,container):
+        if not link_id:return
+        def worker():
+            try:
+                soup_json("POST",f"https://{self.session['instance']}/api/v1/account/settings/links/delete/{urllib.parse.quote(str(link_id))}",token=self.session["access_token"])
+                GLib.idle_add(self._fetch_profile_links,container)
+            except Exception as error:print(f"Falha ao remover link do perfil: {error}")
+        threading.Thread(target=worker,daemon=True).start()
+
+    def _choose_profile_image(self,field):
+        chooser=Gtk.FileChooserNative.new("Escolher imagem",self,Gtk.FileChooserAction.OPEN,"Enviar","Cancelar")
+        chooser.connect("response",lambda d,response:self._upload_profile_image(d.get_file().get_path(),field) if response==Gtk.ResponseType.ACCEPT and d.get_file() else None)
+        chooser.show()
+
+    def _upload_profile_image(self,path,field):
+        if not path:return
+        def worker():
+            try:
+                mime=mimetypes.guess_type(path)[0] or "image/jpeg"
+                multipart=Soup.Multipart.new(Soup.FORM_MIME_TYPE_MULTIPART)
+                multipart.append_form_file(field,Path(path).name,mime,path)
+                url=f"https://{self.session['instance']}/api/v1/account/settings/update-avatar"
+                message=Soup.Message.new_from_multipart(url,multipart)
+                message.get_request_headers().append("Authorization",f"Bearer {self.session['access_token']}")
+                message.get_request_headers().append("Accept","application/json")
+                response=Soup.Session.new().send_and_read(message,None)
+                if message.get_status()<200 or message.get_status()>=300:
+                    body=response.get_data().decode("utf-8","replace") if response else ""
+                    raise RuntimeError(f"HTTP {message.get_status()}: {body[:200]}")
+                payload=json.loads(response.get_data().decode("utf-8","replace")) if response and response.get_data() else {}
+                GLib.idle_add(self._profile_image_upload_done,field,None,payload)
+            except Exception as error:
+                GLib.idle_add(self._profile_image_upload_done,field,str(error),{})
+        threading.Thread(target=worker,daemon=True).start()
+
+    def _profile_image_upload_done(self,field,error,payload):
+        if error:
+            self.feed_status.set_text(f"Não foi possível atualizar a imagem: {error}")
+            self.feed_status.set_visible(True)
+            return GLib.SOURCE_REMOVE
+        data=payload.get("data") or payload if isinstance(payload,dict) else {}
+        if isinstance(data,dict):
+            account=self.session.get("account") or {};account.update(data);self.session["account"]=account
+        page=self.content_stack.get_child_by_name("profile_self")
+        if page:self.content_stack.remove(page)
+        self._open_profile_view()
+        return GLib.SOURCE_REMOVE
+
+    def _profile_edit_done(self,dialog,result,error):
+        if error:
+            return GLib.SOURCE_REMOVE
+        data=result.get("data") or result
+        if isinstance(data,dict):
+            account=self.session.get("account") or {};account.update(data);self.session["account"]=account
+        dialog.destroy()
+        page=self.content_stack.get_child_by_name("profile_self")
+        if page:self.content_stack.remove(page)
+        self._open_profile_view()
+        return GLib.SOURCE_REMOVE
+
+    # --------------------------------------------------------------------------
     # Logout
     # --------------------------------------------------------------------------
 
     def _logout(self, *_args):
+        self._stop_notification_polling()
+        self.notification_snapshot_ready = False
+        self.notification_known_ids.clear()
+        self.notification_known_order.clear()
+        self._update_notification_badge(0)
         try:
             config_path().unlink(missing_ok=True)
         except OSError:
@@ -3714,6 +5482,19 @@ class LoopsWindow(Adw.ApplicationWindow):
 class LoopsApp(Adw.Application):
     def __init__(self):
         super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+        open_notifications = Gio.SimpleAction.new("open-notifications", None)
+        open_notifications.connect("activate", self._open_notifications_action)
+        self.add_action(open_notifications)
+
+    def _open_notifications_action(self, *_args):
+        window = self.props.active_window
+        if window is None:
+            self.activate()
+            window = self.props.active_window
+        if window is not None:
+            window.present()
+            if window.session and window.session.get("access_token"):
+                window._open_notifications_page()
 
     def do_activate(self):
         load_custom_css()

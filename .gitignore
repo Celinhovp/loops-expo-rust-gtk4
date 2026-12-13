@@ -46,6 +46,8 @@ app-example
 .home/
 .npm/
 build_flatpak/
+rust-core/target/
+.flatpak-wheels/
 repo/
 loops.flatpak
 __pycache__/

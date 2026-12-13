@@ -1,0 +1,46 @@
+name: Build & Release Flatpak
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-flatpak:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Flatpak and build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak flatpak-builder ostree elfutils curl
+          flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y flathub org.gnome.Platform//51 org.gnome.Sdk//51
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build native Rust binary inside GNOME SDK
+        run: |
+          flatpak run --user --filesystem=host --share=network \
+            --env=PATH="$HOME/.cargo/bin:/usr/bin:/bin" \
+            --command=cargo org.gnome.Sdk//51 \
+            build --release --manifest-path=rust-core/Cargo.toml --features=gtk-ui --bin=loops-gtk
+
+      - name: Package Flatpak bundle
+        run: |
+          chmod +x build-flatpak.sh
+          ./build-flatpak.sh
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: loops.flatpak
+          generate_release_notes: true

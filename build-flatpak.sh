@@ -15,9 +15,8 @@ mkdir -p "${BUILD_DIR}/files/share/applications"
 mkdir -p "${BUILD_DIR}/files/share/metainfo"
 mkdir -p "${BUILD_DIR}/files/share/icons"
 
-# Copia aplicação GTK4
-install -Dm755 gtk4-app/main.py "${BUILD_DIR}/files/bin/loops"
-install -Dm644 gtk4-app/native_app.py "${BUILD_DIR}/files/bin/native_app.py"
+# Copia binário nativo compilado em Rust
+install -Dm755 rust-core/target/release/loops-gtk "${BUILD_DIR}/files/bin/loops"
 install -Dm644 gtk4-app/style.css "${BUILD_DIR}/files/bin/style.css"
 
 # Copia arquivos desktop e metainfo
@@ -44,6 +43,7 @@ filesystems=xdg-download;
 [Environment]
 # VA-API hardware decoding first; FFmpeg/libav (avdec_*) as software fallback.
 GST_PLUGIN_FEATURE_RANK=vah264dec:512,vah265dec:512,vavp9dec:512,vaav1dec:512,vavp8dec:512,vapostproc:512,avdec_h264:256,avdec_hevc:256,avdec_vp9:256,avdec_aac:256
+GSK_RENDERER=ngl
 EOF
 
 echo "==> Finalizando permissões e metadados do Flatpak..."
@@ -51,11 +51,13 @@ flatpak build-finish "${BUILD_DIR}" \
     --command=loops \
     --share=ipc \
     --share=network \
+    --own-name=org.mpris.MediaPlayer2.Loops \
     --socket=wayland \
     --socket=fallback-x11 \
     --socket=pulseaudio \
     --device=dri \
     --env=GST_PLUGIN_FEATURE_RANK=vah264dec:512,vah265dec:512,vavp9dec:512,vaav1dec:512,vavp8dec:512,vapostproc:512,avdec_h264:256,avdec_hevc:256,avdec_vp9:256,avdec_aac:256 \
+    --env=GSK_RENDERER=ngl \
     --filesystem=xdg-download
 
 echo "==> Exportando para repositório OSTree..."
